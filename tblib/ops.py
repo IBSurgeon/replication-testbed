@@ -23,6 +23,10 @@ def components_of(cl, name, only=None):
     if name in cl.cfg.companion_hosts():
         comps.append("companion")     # after "node": it copies the replica's binary
     if cl.cfg.rcm_enabled and name == cl.cfg.rcm_host:
+        # An RCM-only host needs its fbagent too: it runs --cluster-init
+        # (rcm stand) or is the agent of the rcm member (goafts).
+        if "fbagent" not in comps:
+            comps.append("fbagent")
         comps.append("rcm")
     if only:
         comps = [c for c in comps if c in only.split(",")]
