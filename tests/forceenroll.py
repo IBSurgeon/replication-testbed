@@ -281,7 +281,10 @@ def step_replica_force(cl, res, st, r, timeout):
     sh(cl, r, f"mkdir -p {rd} {inc} && chown firebird:firebird {rd} {inc}")
     ok, n = add_hand_block(cl, r, rp, "replica", inc)
     src = cl.host(r).join(cl.h(r)["firebird"]["root"], "examples", "empbuild", "employee.fdb")
-    cp = cl.hostctl(r, "db-copy-locked", {"db": src, "to": rp, "fixup": "noseq", "replica": "read_only"}, check=False) or {}
+    # Replica mode: read_only on 4/5; on HQbird 2.5/3.0 the master's GUID,
+    # here a GUID of no master (a broken copy).
+    mode = "{" + str(uuid.uuid4()).upper() + "}" if ops.legacy(cl, r) else "read_only"
+    cp = cl.hostctl(r, "db-copy-locked", {"db": src, "to": rp, "fixup": "noseq", "replica": mode}, check=False) or {}
     n = f"{n}; copy GUID {(cp.get('header') or {}).get('guid')}"
     seg = st["name"] + ".journal-"
     sh(cl, r, f"for i in 1 2 3; do printf 'x' > {inc}/{seg}00000000$i; done; chown firebird:firebird {inc}/*; touch -d '1 minute ago' {inc}/*")
@@ -291,7 +294,8 @@ def step_replica_force(cl, res, st, r, timeout):
     row = next((x for x in (pv or {}).get("rows") or [] if (x.get("path") or "").lower() == rp.lower()), None)
     res.record("replica_force: the preview lists the copy with a problem",
                "PASS" if row and (row.get("problems") or row.get("match") in ("none", "") or row.get("sync") == "needs_reinit") else "FAIL",
-               note=f"HTTP {stp}: {json.dumps(row)[:300]}")
+               note=f"HTTP {stp}: problems {(row or {}).get('problems')}, match {(row or {}).get('match')}, "
+                    f"sync {(row or {}).get('sync')}, ready {(row or {}).get('ready')}, guid {(row or {}).get('guid')}")
     body = {"master": mid, "databases_root": (pv or {}).get("databases_root") or "",
             "bindings": [{"path": rp, "db_id": dbid}]}
     plain = start_cmd(cl, "POST", f"/v1/nodes/{rid}/takeover/apply", body)
