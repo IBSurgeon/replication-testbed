@@ -22,6 +22,14 @@ Steps (each through the RCM API, as the pages send it):
   reset_journal  the dry run of reset-journal gives the counts; the real run
                  (command reset_journal) moves the journal to quarantine and
                  sets journal_reset_at; a reinit; new rows replicate
+  reset_lagging  the replica is BEHIND at the reset: its node is stopped,
+                 the master writes rows (archived, not shipped), the reset
+                 moves those segments to quarantine, new rows follow, the
+                 replica node starts again. RCM must show it needs a reinit
+                 (the replica's NEEDS_REINIT, the Databases row or an alert
+                 that names a reinit) within 10 minutes; a replica that sits
+                 IN_SYNC or waits without a word is a FAIL. Then a reinit;
+                 the rows match
   refusals       reset-journal on a replica node: 409 not_master; a master
                  node.json without firebird.fbagent_url: the node does not
                  start (config check), the reset through RCM does not run,
@@ -49,7 +57,7 @@ from ._sm import Trace
 
 HELP = "Force enroll, Force as new replica, Reset journal (node minor 34) through RCM"
 
-STEPS = ["master_force", "replica_force", "reset_journal", "refusals"]
+STEPS = ["master_force", "replica_force", "reset_journal", "reset_lagging", "refusals"]
 SUB = "fe"
 NAME = "fe1.fdb"
 
@@ -365,6 +373,95 @@ def step_reset_journal(cl, res, st, r, timeout):
                note=f"reinit HTTP {stx} {(job or {}).get('status') if isinstance(job, dict) else job}; {rep}")
 
 
+def rcm_row(cl, dbid, rid):
+    """The status of the replica row of rid in the m2 block of master db
+    dbid on the RCM Databases page ("" when not found)."""
+    try:
+        _rcm.poll_now(cl)
+        page = _rcm.table(cl, "m2")
+    except TbError as e:
+        return f"table: {e}"
+    for b in _rcm.blocks(page).values():
+        if b.get("master_db") == dbid:
+            rows = _rcm.replica_rows(b, rid)
+            return ",".join(str(x.get("status")) for x in rows) if rows else "no row"
+    return "no block"
+
+
+def db_alerts(cl, rid, dbid):
+    """Open RCM alerts of the replica node, or of the database, as
+    "code: message"."""
+    out = []
+    for a in _rcm.alerts(cl):
+        text = json.dumps(a).lower()
+        if rid.lower() in text or dbid.lower() in text:
+            out.append(f"{a.get('code')}: {str(a.get('message'))[:160]}")
+    return out
+
+
+def step_reset_lagging(cl, res, st, r, timeout):
+    m = cl.cfg.master
+    mid, rid = cl.h(m)["node_id"], cl.h(r)["node_id"]
+    db, dbid = st.get("db"), st.get("db_id")
+    if not dbid:
+        res.record("reset_lagging", "SKIP", note="master_force did not register fe1")
+        return
+    # Row IDs new on every run: the step may run again on the same database.
+    b = 100000 + (int(time.time()) % 100000) * 2000
+    add_rows(cl, m, db, b, 10)
+    ok, rep = counts_match(cl, db, [r], timeout)
+    rrec = replica_record(cl, r, db) or {}
+    res.record("reset_lagging setup: the replica is in sync first", "PASS" if ok else "FAIL",
+               note=f"{rrec.get('db_id')} {rrec.get('state')}; {rep[:150]}")
+    tr = Trace(cl, r, rrec.get("db_id", ""))
+    a0 = set(db_alerts(cl, rid, dbid))
+    before = files(cl, m, db + ".Replaced/force-*/*/*")
+    try:
+        cl.hostctl(r, "node-svc", {"action": "stop"}, check=False)
+        # Rows the replica does not get: Firebird archives the segments on
+        # the master (journal_archive_timeout 60 s), the node cannot ship.
+        for k in range(3):
+            w = add_rows(cl, m, db, b + 100 + 100 * k, 20)
+            if not (isinstance(w, dict) and w.get("ok")):
+                raise TbError(f"writes on the master while the replica is down: {str(w)[:200]}")
+            time.sleep(70)
+        unsent = len(files(cl, m, db + ".LogArch/*"))
+        c = start_cmd(cl, "POST", f"/v1/nodes/{mid}/databases/{dbid}/reset-journal", {"clear_journal": False})
+        after = files(cl, m, db + ".Replaced/force-*/*/*")
+        res.record("reset_lagging: the reset runs while the replica is behind, the unsent segments go to quarantine",
+                   "PASS" if c.get("state") == "succeeded" and len(after) > len(before) else "FAIL",
+                   note=f"{c.get('state')} {c.get('error') or ''}; LogArch before the reset {unsent}; quarantine {len(before)} -> {len(after)}")
+        add_rows(cl, m, db, b + 500, 20)
+        time.sleep(70)
+    finally:
+        cl.hostctl(r, "node-svc", {"action": "start"}, check=False)
+    t0 = time.time()
+    seen = {}
+
+    def shown():
+        ch = tr.chain(head=False)
+        row = rcm_row(cl, dbid, rid)
+        al = [x for x in db_alerts(cl, rid, dbid) if x not in a0]
+        seen.update(chain=ch, row=row, alerts=al)
+        # sequence_gap and segment_unavailable: their runbooks name the
+        # reinit (RCM web handlers_runbook.go).
+        return (any(x.startswith("NEEDS_REINIT") for x in ch) or "reinit" in row.lower()
+                or any("reinit" in x.lower() or x.split(":")[0] in ("sequence_gap", "segment_unavailable") for x in al))
+    hit = wait_for(shown, 600, 20)
+    took = int(time.time() - t0)
+    same, rep2 = counts_match(cl, db, [r], 30)
+    res.record("reset_lagging: RCM shows that the lagging replica needs a reinit",
+               "PASS" if hit else "FAIL",
+               note=f"after {took}s: replica states {' > '.join(seen.get('chain') or [])[:200] or '(no change)'}; "
+                    f"RCM row {seen.get('row')}; alerts {seen.get('alerts')}; rows {'match' if same else 'differ'} {rep2[:120]}")
+    stx, job = _rcm.reinit(cl, mid, dbid, rid)
+    add_rows(cl, m, db, b + 1000, 20)
+    ok, rep = counts_match(cl, db, [r], timeout)
+    res.record("reset_lagging: reinit, then the rows match",
+               "PASS" if isinstance(job, dict) and job.get("status") == "ok" and ok else "FAIL",
+               note=f"reinit HTTP {stx} {(job or {}).get('status') if isinstance(job, dict) else job}; {rep}")
+
+
 def step_refusals(cl, res, st, r):
     m = cl.cfg.master
     mid, rid = cl.h(m)["node_id"], cl.h(r)["node_id"]
@@ -450,6 +547,8 @@ def run(cl, a):
         step_replica_force(cl, res, st, r, a.catchup_timeout)
     if "reset_journal" in steps:
         step_reset_journal(cl, res, st, r, a.catchup_timeout)
+    if "reset_lagging" in steps:
+        step_reset_lagging(cl, res, st, r, a.catchup_timeout)
     if "refusals" in steps:
         step_refusals(cl, res, st, r)
     log(f"forceenroll: engine {cl.fb_engine(m)}, fe1 {st.get('db')} db_id {st.get('db_id')}")
