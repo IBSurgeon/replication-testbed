@@ -259,12 +259,6 @@ class T:
             self.res.record(f"{case}: the text names the removed old copy only when it was removed",
                             "PASS" if says == removed else "FAIL", old_copy_removed=removed, text_says=says,
                             note="" if removed else "enough space: the replica kept its old copy")
-        if sent is not None:
-            # After the image was sent the replica places it on its own: the
-            # text must say "may have placed", and before that it must not.
-            says = "may have placed" in (j.get("error") or "")
-            self.res.record(f"{case}: the text says the replica may have placed the image only after it was sent",
-                            "PASS" if says == sent else "FAIL", image_sent=sent, text_says=says)
         c = self.command(cid) if cid else {}
         self.res.record(f"{case}: the command is closed", "PASS" if c.get("state") == "failed" else "FAIL",
                         state=c.get("state"), error=(c.get("error") or "")[:200])
@@ -274,10 +268,28 @@ class T:
                         http=st, code=(b or {}).get("code") if isinstance(b, dict) else None,
                         interrupted_phase=(b or {}).get("interrupted_phase") if isinstance(b, dict) else None,
                         note="minor 31 answer" if minor31 else "no job on the node (older node, or a later job)")
+        nphase = b.get("interrupted_phase") if minor31 else ""
         if phase and minor31:
+            # A crash meant for the transfer may come after the complete went
+            # out: a node of 2027.5.17 keeps the phase seeding from then on.
+            got = b.get("interrupted_phase")
             self.res.record(f"{case}: interrupted_phase is the phase of the crash",
-                            "PASS" if b.get("interrupted_phase") == phase else "FAIL",
-                            got=b.get("interrupted_phase"), want=phase)
+                            "PASS" if got == phase or (phase == "transfer" and got == "seeding") else "FAIL",
+                            got=got, want=phase)
+        if sent is not None:
+            # After the image was sent the replica places it on its own: the
+            # text must say "may have placed", and before that it must not.
+            # Sent: the scenario says so, or (RCM's rule) the job's copy step
+            # is done, its seeding step was reached, or the node's phase is
+            # seeding or catchup.
+            steps = {x.get("id"): x.get("state") for x in j.get("steps") or []}
+            sent_seen = (steps.get("copying") == "done" or steps.get("seeding") in ("active", "done", "failed")
+                         or nphase in ("seeding", "catchup"))
+            want = sent or sent_seen
+            says = "may have placed" in (j.get("error") or "")
+            self.res.record(f"{case}: the text says the replica may have placed the image only after it was sent",
+                            "PASS" if says == want else "FAIL", image_sent=want, text_says=says,
+                            copying=steps.get("copying"), seeding=steps.get("seeding"), node_phase=nphase)
         for op in ("resume", "cancel"):
             st, out = self.ctl(op)
             code = ((out or {}).get("error") or {}).get("code") if isinstance(out, dict) else None
@@ -453,6 +465,12 @@ def rcm_file_autoreinit(t, ar):
     time.sleep(5)
 
 
+def restart_rcm(t):
+    """RCM reads auto_reinit at start: a PUT answers restart_required."""
+    t.sh(t.rcm, "systemctl restart hqbirdrcm")
+    time.sleep(5)
+
+
 def rcm_jobs(t, since):
     r = t.cl.module(t.rcm, "92-ident", "rcm-reinits", {"rcm_dir": t.cl.h(t.rcm)["paths"]["rcm"]}, check=False)[1]
     return [j for j in (r or {}).get("reinits") or []
@@ -483,6 +501,8 @@ def sc_autoreinit(t, case):
         if st == 409 and "rcm_config_read_only" in json.dumps(out):
             rcm_file_autoreinit(t, ar)
             by_file = True
+        elif "auto_reinit" in ((out or {}).get("restart_required") or [] if isinstance(out, dict) else []):
+            restart_rcm(t)
         _, conf = t.api("GET", "/v1/rcm/config")
         run_ar = ((conf or {}).get("running") or {}).get("auto_reinit") or {} if isinstance(conf, dict) else {}
         t.res.record(f"{case}: autoreinit on for the master node only", "PASS" if run_ar.get("enabled") else "FAIL",
@@ -542,7 +562,9 @@ def sc_autoreinit(t, case):
             rcm_file_autoreinit(t, None)
             log("rcm.json back, RCM restarted")
         elif old is not None:
-            st, _ = t.api("PUT", "/v1/rcm/config", {"auto_reinit": old})
+            st, out = t.api("PUT", "/v1/rcm/config", {"auto_reinit": old})
+            if "auto_reinit" in ((out or {}).get("restart_required") or [] if isinstance(out, dict) else []):
+                restart_rcm(t)
             log(f"auto_reinit back (HTTP {st})")
 
 
