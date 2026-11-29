@@ -14,6 +14,10 @@ Steps:
   busy_writers    a reinit while a transaction that has written stays open:
                   the node retries the lock and gives up (reinit_busy_writers);
                   once it is gone the reinit goes through
+  busy_writers_rcm the same through RCM (node minor 30): the job code
+                  reinit_busy_writers, the list of every open writer
+                  (rule all_writers) on the node, in RCM and on the page the
+                  link opens, then the disconnect from that list and the retry
   properties      a foreign edit of replconf.properties raises
                   replconf_properties_changed and the node does not fix it
   valid_date      a valid date 20 days ahead raises replconf_expiring; the
@@ -23,18 +27,22 @@ Steps:
 Linux hosts only for now (the host helpers of the last steps are Linux)."""
 import base64
 import datetime
+import html
 import json
+import re
 import time
+import urllib.parse
 
 from tblib import ops
 from tblib.cluster import TbError, log
 from tblib.results import Results
 
+from . import _rcm
 from ._common import add_load_args, converge_and_record, pick_replicas
 
 HELP = "HQbird 2.5/3.0: activation, flow, restart, reinit without replay, properties, valid date, turn to normal"
 
-STEPS = ["activation", "publications", "flow", "restart", "busy_writers", "properties", "valid_date", "turn_to_normal"]
+STEPS = ["activation", "publications", "flow", "restart", "busy_writers", "busy_writers_rcm", "properties", "valid_date", "turn_to_normal"]
 
 
 def add_args(p):
@@ -194,6 +202,9 @@ def run(cl, a):
                    note=f"{op.get('state')} {str(op.get('error') or '')[:200]}")
         converge_and_record(cl, res, f"after the reinit {d['path']}", [d["path"]], a.catchup_timeout, [r])
 
+    if "busy_writers_rcm" in steps and reps:
+        busy_writers_rcm(cl, res, dbs[0], m, reps[0], a.catchup_timeout)
+
     if "properties" in steps:
         doc = replconf(cl, m)
         props, conf = doc.get("properties"), doc.get("conf_path")
@@ -256,3 +267,71 @@ def run(cl, a):
                        note=f"{op.get('state')} {str(op.get('error') or '')[:200]}")
 
     return res.finish()
+
+
+def busy_writers_rcm(cl, res, d, m, r, catchup_timeout):
+    """reinit_busy_writers through RCM: the code, the list of every open
+    writer and the way out from it (disconnect, retry)."""
+    if not _rcm.ready(cl):
+        res.record("busy_writers_rcm", "SKIP", note="no RCM (rcm_enabled, rcm_user, rcm_password)")
+        return
+    mid, rid, db = cl.h(m)["node_id"], cl.h(r)["node_id"], d["db_id"]
+    cl.hostctl(m, "hold-tx", {"db": d["path"], "seconds": 1200})
+    time.sleep(3)
+    t0 = time.time()
+    st, job = _rcm.reinit(cl, mid, db, rid, timeout=900)
+    job = job if isinstance(job, dict) else {}
+    res.record("RCM reinit with a writer open: job code reinit_busy_writers",
+               "PASS" if job.get("status") == "failed" and job.get("code") == "reinit_busy_writers" else "FAIL",
+               note=f"HTTP {st}, {job.get('status')} code {job.get('code')!r} after {time.time() - t0:.0f}s: {str(job.get('error'))[:200]}",
+               job=job)
+
+    # The smooth check (the default rule) and every open writer.
+    _, smooth = cl.api(m, "GET", f"/v1/databases/{db}/longtx", check_status=False)
+    st, rep = cl.api(m, "GET", f"/v1/databases/{db}/longtx?rule=all_writers", check_status=False)
+    rep = rep if isinstance(rep, dict) else {}
+    ids = [t.get("attachment_id") for t in rep.get("top") or [] if t.get("attachment_id")]
+    smooth = smooth if isinstance(smooth, dict) else {}
+    res.record("node longtx?rule=all_writers lists the writer",
+               "PASS" if st == 200 and rep.get("rule") == "all_writers" and rep.get("total_transactions", 0) >= 1 and ids else "FAIL",
+               note=f"HTTP {st}: {rep.get('total_transactions')} tx in {rep.get('total_connections')} conn, attachments {ids}; "
+                    f"default rule: {smooth.get('total_transactions')} tx", report=rep, smooth=smooth)
+    st, rrep = _rcm.api(cl, "GET", f"/v1/nodes/{mid}/databases/{db}/longtx?rule=all_writers")
+    rrep = rrep if isinstance(rrep, dict) else {}
+    res.record("RCM longtx?rule=all_writers passes the rule to the node",
+               "PASS" if st == 200 and rrep.get("rule") == "all_writers" and rrep.get("total_transactions", 0) >= 1 else "FAIL",
+               note=f"HTTP {st}: rule {rrep.get('rule')!r}, {rrep.get('total_transactions')} tx")
+
+    # The link of the failed job, and the page it opens.
+    want = {"node": [mid], "db": [db], "rule": ["all_writers"], "to": [rid]}
+    found = []
+    for q in ("/partials/databases", f"/partials/databases?master={mid}", "/partials/db-table?tab=m2", "/partials/db-table?tab=m3"):
+        st, page = _rcm.web(cl, q)
+        if st != 200 or not isinstance(page, str):
+            continue
+        for href in re.findall(r'href="(/reinit/longtx\?[^"]*)"', page):
+            if urllib.parse.parse_qs(urllib.parse.urlsplit(html.unescape(href)).query) == want:
+                found.append(q)
+                break
+    res.record("Databases page: link 'Open the list' with rule all_writers", "PASS" if found else "FAIL",
+               note=f"in {found}" if found else f"no link with {want} in the databases partials")
+    st, page = _rcm.web(cl, f"/reinit/longtx?node={mid}&db={db}&rule=all_writers&to={rid}")
+    page = page if isinstance(page, str) else ""
+    rule_set = 'const LT_RULE = "all_writers"' in page
+    res.record("page /reinit/longtx?rule=all_writers", "PASS" if st == 200 and rule_set else "FAIL",
+               note=f"HTTP {st}, {len(page)} bytes, LT_RULE {'set' if rule_set else 'missing'}")
+
+    # Disconnect from that list, then the retry goes through at once.
+    st, out = _rcm.api(cl, "POST", f"/v1/nodes/{mid}/databases/{db}/longtx/disconnect",
+                       {"attachment_ids": ids, "rule": "all_writers"})
+    out = out if isinstance(out, dict) else {}
+    left = (out.get("report") or {}).get("total_transactions")
+    res.record("RCM disconnect with rule all_writers ends the writer",
+               "PASS" if st == 200 and sorted(out.get("disconnected") or []) == sorted(ids) and not left else "FAIL",
+               note=f"HTTP {st}: disconnected {out.get('disconnected')}, skipped {out.get('skipped')}, left {left}")
+    t0 = time.time()
+    st, job = _rcm.reinit(cl, mid, db, rid, timeout=1800)
+    job = job if isinstance(job, dict) else {}
+    res.record("RCM reinit after the disconnect", "PASS" if job.get("status") == "ok" else "FAIL",
+               note=f"HTTP {st}, {job.get('status')} after {time.time() - t0:.0f}s {str(job.get('error') or '')[:200]}")
+    converge_and_record(cl, res, f"after the RCM reinit {d['path']}", [d["path"]], catchup_timeout, [r])
