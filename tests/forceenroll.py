@@ -21,15 +21,16 @@ Steps (each through the RCM API, as the pages send it):
                  rows match
   reset_journal  the dry run of reset-journal gives the counts; the real run
                  (command reset_journal) moves the journal to quarantine and
-                 sets journal_reset_at; a reinit; new rows replicate
+                 sets journal_reset_at; a replica that goes on stays Ok in
+                 RCM; a reinit; new rows replicate
   reset_lagging  the replica is BEHIND at the reset: its node is stopped,
                  the master writes rows (archived, not shipped), the reset
                  moves those segments to quarantine, new rows follow, the
-                 replica node starts again. RCM must show it needs a reinit
-                 (the replica's NEEDS_REINIT, the Databases row or an alert
-                 that names a reinit) within 10 minutes; a replica that sits
-                 IN_SYNC or waits without a word is a FAIL. Then a reinit;
-                 the rows match
+                 replica node starts again. Within 10 minutes RCM must show
+                 the replica row as Error with a detail that names a reinit
+                 (RCM 2027.5.18+: the master's pair is GAP_HALTED), and the
+                 master's sequence_gap alert must name the journal reset
+                 (node protocol minor 34+). Then a reinit; the rows match
   refusals       reset-journal on a replica node: 409 not_master; a master
                  node.json without firebird.fbagent_url: the node does not
                  start (config check), the reset through RCM does not run,
@@ -365,6 +366,14 @@ def step_reset_journal(cl, res, st, r, timeout):
                "PASS" if seen or same else "FAIL",
                note=f"replica {rrec.get('db_id')}: {' > '.join(tr.chain())[:200]}; "
                     + ("NEEDS_REINIT" if seen else f"no NEEDS_REINIT, rows {'match' if same else 'differ'} before the reinit {rep[:150]}"))
+    if same:
+        # A replica in sync at the reset goes on: RCM must not mark it Error
+        # (the master's pair is not GAP_HALTED).
+        _rcm.poll_now(cl)
+        sui, det, gaps = rcm_side(cl, dbid, rid)
+        res.record("reset_journal: RCM keeps the in-sync replica Ok after the reset",
+                   "PASS" if sui == "Ok" and rid not in gaps else "FAIL",
+                   note=f"RCM row {rcm_row(cl, dbid, rid)} / {sui} {det!r}; gap_peers {gaps}")
     stx, job = _rcm.reinit(cl, mid, dbid, rid)
     add_rows(cl, m, db, 3000, 20)
     ok, rep = counts_match(cl, db, [r], timeout)
@@ -386,6 +395,31 @@ def rcm_row(cl, dbid, rid):
             rows = _rcm.replica_rows(b, rid)
             return ",".join(str(x.get("status")) for x in rows) if rows else "no row"
     return "no block"
+
+
+def rcm_side(cl, dbid, nid):
+    """The replica side of node nid in the group of master db dbid, from
+    GET /v1/databases (pair.Build, what the Databases page renders):
+    (status_ui, error_detail, master gap_peers); ("", "", []) when not found."""
+    st, body = _rcm.api(cl, "GET", "/v1/databases")
+    for g in (body or {}).get("databases") or [] if isinstance(body, dict) else []:
+        ms = g.get("masters") or []
+        if not any(x.get("db_id") == dbid for x in ms):
+            continue
+        gaps = [p for x in ms for p in (x.get("gap_peers") or [])]
+        for x in g.get("replicas") or []:
+            if x.get("node_id") == nid:
+                return x.get("status_ui") or "", x.get("error_detail") or "", gaps
+        return "", "", gaps
+    return "", "", []
+
+
+def gap_alert(cl, dbid):
+    """The message of the open sequence_gap alert of db dbid ("" if none)."""
+    for a in _rcm.alerts(cl, "sequence_gap"):
+        if dbid.lower() in json.dumps(a).lower():
+            return str(a.get("message") or "")
+    return ""
 
 
 def db_alerts(cl, rid, dbid):
@@ -437,23 +471,32 @@ def step_reset_lagging(cl, res, st, r, timeout):
         cl.hostctl(r, "node-svc", {"action": "start"}, check=False)
     t0 = time.time()
     seen = {}
+    at = {}
 
     def shown():
         ch = tr.chain(head=False)
+        _rcm.poll_now(cl)
         row = rcm_row(cl, dbid, rid)
+        sui, det, gaps = rcm_side(cl, dbid, rid)
+        msg = gap_alert(cl, dbid)
         al = [x for x in db_alerts(cl, rid, dbid) if x not in a0]
-        seen.update(chain=ch, row=row, alerts=al)
-        # sequence_gap and segment_unavailable: their runbooks name the
-        # reinit (RCM web handlers_runbook.go).
-        return (any(x.startswith("NEEDS_REINIT") for x in ch) or "reinit" in row.lower()
-                or any("reinit" in x.lower() or x.split(":")[0] in ("sequence_gap", "segment_unavailable") for x in al))
+        seen.update(chain=ch, row=row, status=sui, detail=det, gaps=gaps, gap_msg=msg, alerts=al)
+        # RCM f02dc2a: the replica row is Error with "reinit" in its detail
+        # (the master's pair is GAP_HALTED); node 9166c91: the sequence_gap
+        # text names the journal reset.
+        if "row" not in at and sui == "Error" and row == "Error" and "reinit" in det.lower():
+            at["row"] = int(time.time() - t0)
+        if "alert" not in at and "journal of this database was reset at" in msg:
+            at["alert"] = int(time.time() - t0)
+        return "row" in at and "alert" in at
     hit = wait_for(shown, 600, 20)
-    took = int(time.time() - t0)
     same, rep2 = counts_match(cl, db, [r], 30)
-    res.record("reset_lagging: RCM shows that the lagging replica needs a reinit",
+    res.record("reset_lagging: RCM shows the lagging replica as Error (reinit), the gap alert names the reset",
                "PASS" if hit else "FAIL",
-               note=f"after {took}s: replica states {' > '.join(seen.get('chain') or [])[:200] or '(no change)'}; "
-                    f"RCM row {seen.get('row')}; alerts {seen.get('alerts')}; rows {'match' if same else 'differ'} {rep2[:120]}")
+               note=f"row Error after {at.get('row', '-')}s, alert after {at.get('alert', '-')}s; "
+                    f"RCM row {seen.get('row')} / {seen.get('status')}: {seen.get('detail')!r}; gap_peers {seen.get('gaps')}; "
+                    f"sequence_gap {seen.get('gap_msg')!r}; replica states {' > '.join(seen.get('chain') or [])[:160] or '(no change)'}; "
+                    f"rows {'match' if same else 'differ'} {rep2[:100]}")
     stx, job = _rcm.reinit(cl, mid, dbid, rid)
     add_rows(cl, m, db, b + 1000, 20)
     ok, rep = counts_match(cl, db, [r], timeout)
