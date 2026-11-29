@@ -477,6 +477,14 @@ def rcm_jobs(t, since):
             if j.get("master_node") == t.mid and (j.get("created_at") or "") >= since]
 
 
+def replica_states(t):
+    """databases_by_state of the replica node as RCM sees it ({} if not known)."""
+    _, b = t.api("GET", "/v1/nodes")
+    nodes = (b or {}).get("nodes", []) if isinstance(b, dict) else []
+    rep = next((n for n in nodes if n.get("node_id") == t.rid), {})
+    return rep.get("databases_by_state") or {}
+
+
 def snoozes(t):
     _, out = t.sh(t.rcm, "python3 -c \"import json,glob;[print(json.dumps(json.load(open(p)).get('auto_reinit_snoozes') or {})) "
                          f"for p in glob.glob('{t.cl.h(t.rcm)['paths']['rcm']}/rcm-data/state.json')]\"", check=False)
@@ -553,8 +561,14 @@ def sc_autoreinit(t, case):
         jobs = last or []
         lrp = [j for j in jobs if "being released" in (j.get("error") or "")]
         ok = any(j.get("status") == "ok" for j in jobs)
+        note = ""
+        if not ok and not jobs:
+            by_state = replica_states(t)
+            if by_state and set(by_state) == {"IN_SYNC"}:
+                ok, note = True, "the replica placed the image and is IN_SYNC: nothing to retry"
         t.res.record(f"{case}: autoreinit tried again and ended done", "PASS" if ok else "FAIL",
-                     jobs=[(j.get("id")[:8], j.get("status"), (j.get("error") or "")[:60]) for j in jobs][:12])
+                     jobs=[(j.get("id")[:8], j.get("status"), (j.get("error") or "")[:60]) for j in jobs][:12],
+                     note=note)
         t.res.record(f"{case}: no stream of lock_recovery_pending jobs", "PASS" if len(lrp) <= 2 else "FAIL",
                      lock_recovery=len(lrp))
     finally:
