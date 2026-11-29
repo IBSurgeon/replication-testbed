@@ -712,3 +712,24 @@ python tb.py test reseat --only setup --service st3
 python tb.py test reseat --only cycle --rounds 40
 python tb.py test reseat --only behind,seg1,kill,noagent,nolink [--third-wait 30] [--kill-points fixup,conf]
 ```
+
+## forceenroll
+
+hqcluster-node protocol minor 34 and RCM 2027.5.18 (hqcluster-node
+`docs/takeover-force-enroll-plan.ru.md`): Force enroll, Force as new replica
+and Reset journal, each through the RCM API as the pages send it. Needs RCM
+on, a replica and `dbs prepare`. Linux hosts, any engine (2.5, 3.0, 4.0, 5.0).
+
+| Step | What |
+|---|---|
+| master_force | `<db_root>/fe/<name>` on the master: a hand-written block (4/5: in `replication.conf` outside the node's section; 2.5/3.0: a record in the node's replconf file with a foreign DBRegID), rows, one archived segment deleted. The takeover candidate has `journal_gap`; the enroll dry run with `force_enroll_paths` gives the counts; the real run registers the database, the hand block is gone, the old journal is in `<db>.Replaced/force-*/`; Firebird restarts through the node |
+| replica_force | on the replica, a copy of another GUID in replica mode with a hand-written replica block and three old mailbox files. The preview lists it; the apply without force is refused; with `force` it is taken over (`result.forced`), the mailbox is in quarantine; restart, reinit, rows match |
+| reset_journal | the dry run gives the counts and moves nothing; the command `reset_journal` moves the journal to quarantine and sets a new `journal_reset_at`; after new rows the replica stops at `NEEDS_REINIT` or goes on with the master's rows (the reset keeps the header's sequence); reinit; new rows replicate |
+| refusals | reset-journal on a replica node: 409 `not_master`. node.json without `firebird.fbagent_url`: the node does not start, the reset through RCM does not run, nothing moved; node.json is put back |
+
+A second run on the same stand needs a new `--name` (the first database stays
+registered).
+
+```bash
+python tb.py test forceenroll [--steps master_force,replica_force,reset_journal,refusals] [--name fe2.fdb]
+```

@@ -80,3 +80,44 @@ def encode(valid_till, reg_name="HQBird empty project", fmt="v1.2"):
     text = (HEADER + fmt + CRLF + "RegName=" + reg_name + CRLF + "ValidTill=" + valid_till + CRLF
             + "RCIs=" + data.hex().upper() + CRLF)
     return text.encode("latin-1")
+
+
+def _plain(data):
+    """(format, reg_name, valid_till line, plain text) of a file."""
+    lines = data.decode("latin-1").split("\n")
+    fmt = lines[0].strip()[len(HEADER):]
+    reg, valid, raw = "", "", b""
+    for line in lines[1:]:
+        token, _, value = line.strip().partition("=")
+        if token == "RegName":
+            reg = value.strip()
+        elif token == "ValidTill":
+            valid = value.strip()
+        elif token == "RCIs":
+            raw = bytes.fromhex(value.strip()[: len(value.strip()) // 2 * 2])
+    if fmt == "v1.2":
+        raw = b"".join(_decrypt(raw[i:i + 8]) for i in range(0, len(raw), 8))
+        raw = raw[raw[0]:]
+    return fmt, reg, valid, raw.decode("latin-1")
+
+
+def add_records(data, records):
+    """The file with records added, each a list of (key, value) in the order
+    DataGuard writes them (a hand-written block for a test). The values are
+    hex-encoded as the plugin reads them."""
+    fmt, reg, valid, plain = _plain(data)
+    if not plain.endswith(MARKER):
+        raise ValueError("no check marker")
+    head, rest = plain[:10] + CRLF, plain[10 + len(CRLF):]
+    add = "".join("".join(f"{k}={v.encode('latin-1').hex().upper()}{CRLF}" for k, v in r) + CRLF + CRLF
+                  for r in records)
+    body = (head + add + rest).encode("latin-1")
+    if fmt == "v1.2":
+        k = 1
+        if (len(body) + 1) % 8:
+            k = 8 - (len(body) + 1) % 8 + 1
+        buf = bytes([k]) + os.urandom(k - 1) + body
+        body = b"".join(_encrypt(buf[i:i + 8]) for i in range(0, len(buf), 8))
+    text = (HEADER + fmt + CRLF + "RegName=" + reg + CRLF + "ValidTill=" + valid + CRLF
+            + "RCIs=" + body.hex().upper() + CRLF)
+    return text.encode("latin-1")

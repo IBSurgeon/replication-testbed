@@ -64,6 +64,7 @@ python tb.py test replconfdate               # HQbird 2.5/3.0: the replconf vali
 python tb.py test upgrade --old-dist DIR     # 2027.1.x -> this build over its state (fresh install or last)
 python tb.py test pubtables                  # node 2027.4.4: publication per table, on/off, syncs under load (4.0/5.0)
 python tb.py test replicakeep                # node 2027.4.4: a replica keeps its reinit copies with recursive=false
+python tb.py test forceenroll                # node minor 34: Force enroll, Force as new replica, Reset journal through RCM (all engines)
 python tb.py test reinitroot                 # node 2027.4.4: a missing databases root named and created (prepare)
 python tb.py test restartwait                # node 2027.4.4: the wait for the replica's restart; no extra restart
 python tb.py test guidsigns                  # node 2027.4.5: master_guid of a replica; replica_control_missing
@@ -111,6 +112,7 @@ python tb.py hosts wipe --hosts all --yes    # remove all the test bed put on th
 | 30 | test | `test switchover` | on a `rcm up` stand with a service of two hosts and HAProxy routers, under load through a router: switchovers back and forth, a failover by hand after a power-off of the master host (`hosts.<h>.power`), automatic failover: no failover when the RCM host is cut off or restarts, a failover when the master host is cut off; fence and rejoin |
 | 31 | test | `test reseat` | on a `rcm up --easy` stand of three hosts, a service at the same path on all: switchovers A->B->C->A under load keep the third replica (reseat in place, no reinit, equal data after each); negative cases: C behind, segment 1 lost, C's node killed at each reseat step, no fbagent on C, no link B->C: reseat or reinit, never silent divergence |
 | 20 | test | `test replconfdate` | HQbird 2.5/3.0: the valid date of the node's replconf file. The node's 30-day default, activation and auto-activation of a broken engine, a date written as fbagent writes it, expiry with the clock moved, the plugin before 2.1.0 on a DataGuard file (V-12) |
+| 32 | test | `test forceenroll` | node minor 34, RCM 2027.5.18: Force enroll of a database with a hand-written block and a journal gap, Force as new replica of a broken copy, Reset journal, the refusals (replica node, no fbagent). Every step through the RCM API |
 | – | `10-local` | `install --source local` (`hosts.<replica>.companion`) | a companion: a master-role node next to a replica node on the same Firebird, for `test promote` |
 | – | `06-instance` | `hosts prepare` (Windows, `firebird.copy_of`) | a second Firebird instance on a Windows host: a copy of a root with its own port and service |
 | – | `91-journal`, `92-ident`, `93-stage1` | the review 2026-10-22 tests (`docs/tests.md`, "Review 2026-10-22 scenarios") | node journal, crash and replication.log actions; RCM requests, service, ghost rows and port blocks; UTF8 SQL, journal filters, file ages, firebird.log flood |
