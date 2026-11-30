@@ -734,3 +734,22 @@ registered).
 ```bash
 python tb.py test forceenroll [--steps master_force,replica_force,reset_journal,refusals] [--name fe2.fdb]
 ```
+
+## replicaroot
+
+RCM 2027.5.18 and hqcluster-node protocol minor 35 (hqcluster3
+`docs/RCM_UI_REPLICA_SCAN_ROOT_PLAN.ru.md`, section 7): the Scan button and
+Change folder of a replica node, each through the RCM API as the pages send
+it. Needs RCM on, one replica, `dbs prepare` with 2 databases. Linux,
+Firebird 4.0 or 5.0. Run it on a stand of its own: after `move` the replica's
+folder is a new one.
+
+| Step | What |
+|---|---|
+| scan | Turn to normal for 2 replica databases; the Scan dry run lists both as `ORPHANED`; the scan runs; RCM lists them in Orphaned databases (kind `excluded`) and no replica row is `LAGGING`; after a Firebird restart `firebird.log` has no "Database is not in the replica mode"; Remove forgets both records and the files stay. A reinit (`overwrite_non_replica`) puts the second copy back; the first database keeps no copy |
+| move | Change folder to a new empty folder: the preview keeps the live copy (`stay`), nothing goes `ORPHANED`; Apply without `ack` is 409 `ack_required`, with it the folder changes and the copy keeps its path; after a Firebird restart and load the rows match; a reinit of the database with no copy puts the copy in the new folder; a reinit of the copy that stays re-creates it in place (same record, next generation) |
+| nested | a working database (no replica mode) in a folder inside the current one: the preview refuses `not_replica_files` with its path and warns `nested`; Apply is 409 `root_change_refused`; the folder stays. The database and its folder are removed |
+
+```bash
+python tb.py test replicaroot [--steps scan,move,nested] [--minutes 1]
+```
