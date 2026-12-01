@@ -70,6 +70,16 @@ Firebird 2.5 zip kit into the copy (the HQbird one is kept as
 `security2.fdb.hqbird`) and sets `lab.password` (2.5 uses its first 8
 bytes).
 
+## Firewall of a receive-only replica host
+
+`fw-receiveonly.sh` runs on the replica host as root (Linux, `iptables`,
+`tcpdump`): `on <master-addr> <node-port>` lets in only the node port from
+that address and drops every new outgoing connection; `show` prints the
+counters and the refused packets (NFLOG, by destination); `off` opens the
+host again. Install `tcpdump` before `on`: the host cannot reach a package
+mirror after it. Used for test `receiveonly`; the run of 2026-12-01 is in
+`docs/runs/2026-12-01-receiveonly.ru.md`.
+
 ## Findings
 
 What the lab showed is recorded in hqcluster-node

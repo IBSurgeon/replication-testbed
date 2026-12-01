@@ -20,6 +20,8 @@
   (`NFLOG`, группы для входа и выхода, читает `tcpdump`);
 - открыты только loopback, ответы на установленные соединения, DHCP, ICMP.
 
+Скрипт: `tools/lab/fw-receiveonly.sh` (`on`, `show`, `off`).
+
 Проверка с хоста мастера: порт узла открыт; порты Firebird, fbagent и ssh
 закрыты.
 
