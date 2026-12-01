@@ -121,7 +121,13 @@ class Config:
             if comp["node_port"] == out["node_port"]:
                 raise ConfigError(f"hosts.{name}.companion.node_port must differ from node_port")
         out["companion"] = comp
-        sep = "/" if os_name == "linux" else "\\"
+        # receive_only: a replica with one inbound port. Its node.json gets
+        # receive_only=true, rcm.url "none" and peers without a url: the node
+        # opens no connection to another host, and RCM may only read it.
+        out["receive_only"] = bool(h.get("receive_only", False))
+        if out["receive_only"] and (role != "replica" or comp):
+            raise ConfigError(f"hosts.{name}.receive_only: only a replica host without a companion")
+        sep ="/" if os_name == "linux" else "\\"
         if not out["paths"]["db_root"]:
             if os_name == "linux":
                 out["paths"]["db_root"] = f"/databases/{role}"

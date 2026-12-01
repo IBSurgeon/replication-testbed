@@ -344,7 +344,14 @@ class Cluster:
             # <root>/replconf.hqcluster.hqbird (hqcluster-node plan, U-8).
             del fbj["replication_conf"]
         w = cfg.windows
+        extra = {}
+        if h.get("receive_only"):
+            # One inbound port: no stats push, no address of the master.
+            rcm = {"url": "none"}
+            peers = [{"node_id": p["node_id"]} for p in peers]
+            extra["receive_only"] = True
         return {
+            **extra,
             "node_id": h["node_id"], "role": role, "listen_addr": f":{h['node_port']}",
             "rcm": rcm, "firebird": fbj,
             "databases": {"root": h["paths"]["db_root"], "recursive": True, "template": "*.fdb"},

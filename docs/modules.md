@@ -43,6 +43,13 @@ CA key is kept only in `state/certs/` on the operator machine.
 | `wipe` | everything the test bed put on the host: load processes, `tb-block` firewall rules, rcm, node, an fbagent it installed (an `existing` agent stays); then the same check. `tb.py hosts wipe --hosts H --yes` also removes the work folder |
 | `fbagent-info` | `local_api` settings of an existing agent (the token on a `TBSECRET` line) |
 
+**Receive-only replica** (`hosts.<replica>.receive_only: true`, a replica
+host without a companion): `install` writes its node.json with
+`receive_only: true`, `rcm.url` `"none"` and `peers[]` without a `url`. The
+node then opens no connection to another host, and RCM may only read it
+(hqclusternode protocol minor 36). `rcm.json` lists the node as any replica.
+The firewall of the host is the operator's. Test: `receiveonly`.
+
 **Companion** (Linux replica hosts, `hosts.<replica>.companion {node_id,
 node_port}`): component `companion` installs a second node, role master, in
 `<paths.node>/companion` with its own port and certificate (`gencerts` gets

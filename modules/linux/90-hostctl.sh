@@ -10,6 +10,8 @@
 #   90-hostctl.sh limbo       --db FILE [--fb-root /opt/firebird] [--port 3050]
 #   90-hostctl.sh files       --glob 'PATTERN'
 #   90-hostctl.sh remove-file --path FILE
+#   90-hostctl.sh node-api-rcm --addr HOST:PORT [--method M] [--path P] [--body-b64 B]
+#                              (a node's API with the certificate of RCM)
 #   90-hostctl.sh block-peer  --addr ADDR [--port PORT]      (iptables, both ways)
 #   90-hostctl.sh unblock-peer --addr ADDR [--port PORT]
 #   90-hostctl.sh tail        --path FILE [--lines 50]
@@ -222,6 +224,29 @@ print("TBRESULT " + json.dumps(rows))' <<<"$out"
     ;;
 
   tail) tail -n "$(arg lines 50)" "$(arg path)" ;;
+
+  node-api-rcm)
+    # A node's API called with the certificate of RCM (run on the RCM host):
+    # what a manager may do on that node. --addr HOST:PORT of the node.
+    python3 - "$(arg rcm_dir /opt/hqbirdrcm)/certs" "$(arg addr)" "$(arg method GET)" "$(arg path /v1/health)" "$(arg body_b64)" <<'PY'
+import base64, http.client, json, ssl, sys
+certs, addr, method, path, body = sys.argv[1:6]
+ctx = ssl.create_default_context(cafile=certs + "/ca.crt")
+ctx.check_hostname = False
+ctx.load_cert_chain(certs + "/rcm.crt", certs + "/rcm.key")
+host, _, port = addr.rpartition(":")
+c = http.client.HTTPSConnection(host, int(port), context=ctx, timeout=30)
+data = base64.b64decode(body) if body else None
+c.request(method, path, body=data, headers={"Content-Type": "application/json"} if data else {})
+r = c.getresponse()
+raw = r.read()
+try:
+    b = json.loads(raw or b"null")
+except ValueError:
+    b = raw.decode(errors="replace")[:2000]
+print("TBRESULT " + json.dumps({"status": r.status, "body": b}))
+PY
+    ;;
 
   replctl)
     # Firebird's replica control files ({GUID}) in a journal source folder:
@@ -781,5 +806,5 @@ PY
     result "{\"date\":\"$(date +%F)\",\"epoch\":$(date +%s),\"ntp\":\"$(timedatectl show -p NTP --value 2>/dev/null || echo unknown)\"}"
     ;;
 
-  *) die "usage: 90-hostctl.sh secure-file|node-api|node-svc|fb-svc|counts|limbo|files|remove-file|block-peer|unblock-peer|tail|replctl|statelog|replog-inject|peer-push|node-on-file|nbackup-unlock|nbackup-lock|fb-tool|db-new-guid|rcm-api|rcm-web|write-probe|hold-tx|node-conf-set|file-put|file-restore|file-copy|db-header|db-copy-locked|guid-promote|segment-guids|replace-db|attach|clock" ;;
+  *) die "usage: 90-hostctl.sh secure-file|node-api|node-api-rcm|node-svc|fb-svc|counts|limbo|files|remove-file|block-peer|unblock-peer|tail|replctl|statelog|replog-inject|peer-push|node-on-file|nbackup-unlock|nbackup-lock|fb-tool|db-new-guid|rcm-api|rcm-web|write-probe|hold-tx|node-conf-set|file-put|file-restore|file-copy|db-header|db-copy-locked|guid-promote|segment-guids|replace-db|attach|clock" ;;
 esac
