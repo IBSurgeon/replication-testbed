@@ -36,6 +36,13 @@
 #       The reinit jobs of RCM's state.json (the last 100; RCM keeps running):
 #       id, master_node, master_db, replica_node, command_id, status, phase,
 #       error, created_at. The API has no list of reinit jobs.
+#   92-ident.sh first-password  --rcm-dir DIR [--port 17444]
+#       The first password of a new RCM (test firstpassword). Starts a second
+#       RCM from DIR/hqbirdrcm in a temporary folder, on loopback ports PORT
+#       (operator) and PORT-1 (ingest), and removes it at the end; the RCM of
+#       the stand is not touched. Result: supported (the binary has "passwd"),
+#       host, and what each step gave (the log line of the first start,
+#       must_change, the login page, the CLI and Digest answers, passwd).
 #
 # --rcm-addr HOST:PORT changes the RCM operator address (default 127.0.0.1:7444).
 # The RCM login is TB_RCM_USER / TB_RCM_PASSWORD of secrets.env.
@@ -305,5 +312,124 @@ print("TBRESULT " + json.dumps({"state": path, "reinits": jobs}))
 PY
     ;;
 
-  *) die "usage: 92-ident.sh rcm-http|rcm-digest-fail|rcm-svc|rcm-block|rcm-ghost|rcm-reinits [--key value ...]" ;;
+  first-password)
+    # A second RCM from the binary of the stand, in a temporary folder and on
+    # loopback ports: a new manual install. The RCM of the stand is not
+    # touched. Passwords go to the CLI in its environment, never in the
+    # process list.
+    BIN="$(arg rcm_dir /opt/hqbirdrcm)/hqbirdrcm"
+    [[ -x "$BIN" ]] || die "no $BIN"
+    python3 - "$BIN" "$(arg port 17444)" <<'PY'
+import http.client, json, os, re, secrets, shutil, socket, subprocess, sys, tempfile, time, urllib.parse, urllib.request
+
+binp, port = sys.argv[1], int(sys.argv[2])
+addr = "http://127.0.0.1:%d" % port
+out = {"supported": False}
+
+def clean_env(**extra):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("RCM_")}
+    env.update(extra)
+    return env
+
+def cli(args, password=None, new=None):
+    env = clean_env()
+    if password is not None:
+        env["RCM_PASSWORD"] = password
+    if new is not None:
+        env["RCM_NEW_PASSWORD"] = new
+    p = subprocess.run([binp] + args + ["-addr", addr], cwd=work, env=env, capture_output=True, text=True, timeout=60)
+    text = (p.stdout or "") + (p.stderr or "")
+    m = re.search(r'"code"\s*:\s*"([a-z_]+)"', text)
+    return p.returncode, (m.group(1) if m else ""), text.strip()[-200:]
+
+def first_user():
+    # The one user the new RCM made: its name and whether it must change the
+    # password.
+    with open(os.path.join(work, "rcm-data", "users.json"), encoding="utf-8") as f:
+        users = json.load(f).get("users") or []
+    if len(users) != 1:
+        return "", None
+    return users[0].get("username") or "", bool(users[0].get("must_change"))
+
+usage = subprocess.run([binp, "help"], capture_output=True, text=True, timeout=30)
+if "passwd" not in (usage.stdout or "") + (usage.stderr or ""):
+    print("TBRESULT " + json.dumps(out))
+    sys.exit(0)
+out["supported"] = True
+
+work = tempfile.mkdtemp(prefix="tb-firstpw.")
+proc = None
+try:
+    host = socket.gethostname().strip().split(".")[0].lower()
+    first = host + "password2027"
+    new = "tb-" + secrets.token_hex(8)
+    out["host"] = host
+    subprocess.run([binp, "gencerts", "-out", "certs", "-nodes", "tb-probe:master", "-hosts", "localhost,127.0.0.1"],
+                   cwd=work, env=clean_env(), capture_output=True, timeout=60, check=True)
+    with open(os.path.join(work, "rcm.json"), "w", encoding="utf-8") as f:
+        json.dump({"ingest_addr": "127.0.0.1:%d" % (port - 1), "operator_addr": "127.0.0.1:%d" % port,
+                   "users_file": "rcm-data/users.json", "data_dir": "./rcm-data",
+                   "tls": {"ca_cert": "certs/ca.crt", "cert": "certs/rcm.crt", "key": "certs/rcm.key"},
+                   "nodes": [{"node_id": "tb-probe", "url": "https://127.0.0.1:1", "role": "master"}]}, f)
+    log = open(os.path.join(work, "serve.log"), "w", encoding="utf-8")
+    proc = subprocess.Popen([binp, "serve", "-config", "rcm.json"], cwd=work, env=clean_env(),
+                            stdout=log, stderr=subprocess.STDOUT)
+    up = False
+    for _ in range(60):
+        try:
+            urllib.request.urlopen(addr + "/v1/health", timeout=3)
+            up = True
+            break
+        except Exception:
+            if proc.poll() is not None:
+                break
+            time.sleep(0.5)
+    with open(os.path.join(work, "serve.log"), encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    if not up:
+        out["error"] = "the temporary RCM did not start: " + text.strip()[-300:]
+        raise SystemExit
+    line = next((l for l in text.splitlines() if "users file" in l), "")
+    out["log_first_password"] = ('first password "%s"' % first) in line
+    # The folder is temporary and the password is not a secret: the line as it is.
+    out["log_line"] = line.replace(work, "<dir>")[-220:]
+    user, out["must_change_before"] = first_user()
+    out["user"] = user
+
+    page = urllib.request.urlopen(addr + "/login", timeout=10).read().decode("utf-8", "replace")
+    out["login_host"] = 'id="login-host"' in page and ("<code>%s</code>" % host) in page
+    out["login_no_rule"] = "password2027" not in page
+
+    out["cli_no_password_rc"], _, _ = cli(["status"])
+    out["digest_first_rc"], out["digest_first"], _ = cli(["status"], password=first)
+
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    conn.request("POST", "/login", urllib.parse.urlencode({"username": user, "password": first}),
+                 {"Content-Type": "application/x-www-form-urlencoded", "Sec-Fetch-Site": "same-origin", "Origin": addr})
+    resp = conn.getresponse()
+    resp.read()
+    out["login_status"], out["login_location"] = resp.status, resp.getheader("Location") or ""
+    conn.close()
+
+    out["passwd_rc"], _, out["passwd_out"] = cli(["passwd"], password=first, new=new)
+    out["digest_new_rc"], _, _ = cli(["status"], password=new)
+    out["digest_first_after_rc"], out["digest_first_after"], _ = cli(["status"], password=first)
+    _, out["must_change_after"] = first_user()
+except SystemExit:
+    pass
+except Exception as e:
+    out["error"] = "%s: %s" % (type(e).__name__, str(e)[:300])
+finally:
+    if proc is not None and proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=20)
+        except Exception:
+            proc.kill()
+    shutil.rmtree(work, ignore_errors=True)
+print("TBRESULT " + json.dumps(out))
+PY
+    ;;
+
+  *) die "usage: 92-ident.sh rcm-http|rcm-digest-fail|rcm-svc|rcm-block|rcm-ghost|rcm-reinits|first-password [--key value ...]" ;;
 esac
