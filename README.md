@@ -88,6 +88,7 @@ python tb.py hosts wipe --hosts all --yes    # remove all the test bed put on th
 | 5 | `50-load` | `load start\|stop\|status` | load on one, several or all test databases; write / read / mixed / spike / oltp-emul; with or without changing transactions |
 | 6 | `10-local`, `20-goafts` | `install --hosts replicas` | replicas are installed the same way as the master |
 | 7 | test | `test reinit_cycles` | many reinits (nbackup -L on the master) under load, one or more databases, smooth and standard |
+| 7a | test | `test reinit_keyload` | smooth reinits under a load that changes primary keys: the replay must leave out what the image holds (Firebird 4 and 5) |
 | 8 | test | `test disasters` | node stop/kill, Firebird stop/restart, network partition, under load |
 | 9 | test | `test datacheck` | the node's periodic data check (N-09): history on every node, no mismatch under load, a match once quiet |
 | 10 | test | `test states` | every state and transition (T1-T36) of one database, read from the node's state journal |

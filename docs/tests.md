@@ -50,6 +50,39 @@ python tb.py test reinit_cycles --cycles 5 --db db1 --replicas replica1 --tx ful
 python tb.py test reinit_cycles --cycles 5 --parallel     # all databases at once; the node queues them
 ```
 
+## reinit_keyload
+
+Smooth reinit under a load that changes primary keys (Firebird 4 and 5).
+
+After a smooth reinit the replica replays transactions from the journal over
+the image. A node before 2027.5.20 replayed every transaction that committed
+in the segment `nbackup -L` closed and in the one before it, although the
+image held nearly all of them. An update whose old row is gone becomes an
+insert, and when the update changed the primary key, that insert breaks the
+key. The replica stopped at that block for good.
+
+The test creates `TB_KEYLOAD` (primary key `ID`), publishes it and runs
+batches of small transactions on the master: an update of the primary key,
+then a delete and an insert with a new key.
+
+Per reinit:
+
+- the operation succeeds and the replica's generation goes up;
+- after `--gap` seconds the replica has none of the alerts
+  `replica_replay_failed`, `replica_apply_stuck`,
+  `replication_unrecoverable_error`, `apply_error`, `replication_stopped`.
+
+After all cycles: every replica matches the master, and the count, the sum
+of keys and the sum of values of `TB_KEYLOAD` are the same on both.
+
+With a master before the fix the last check fails: the replica never catches
+up. A replica from 2027.5.20 also raises `replica_replay_failed`.
+
+```bash
+python tb.py test reinit_keyload --cycles 3
+python tb.py test reinit_keyload --db <db_id> --replicas replica1 --gap 60
+```
+
 ## disasters
 
 Each scenario runs under load; after it the load stops and every replica must
