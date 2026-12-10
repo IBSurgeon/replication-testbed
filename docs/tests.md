@@ -83,6 +83,31 @@ python tb.py test reinit_keyload --cycles 3
 python tb.py test reinit_keyload --db <db_id> --replicas replica1 --gap 60
 ```
 
+## reinit_quiet
+
+RCM gives up on a reinit that shows no change for `command_timeout_sec`
+(default 600). Before RCM 2027.5.21 that also hit good reinits: the replica
+checks a large image again after the copy (`SEEDING verifying`), and a second
+reinit waits in the node's queue. The job became `failed` while the node
+worked, and the guards of promote, switchover and automatic reinit no longer
+saw the running copy.
+
+The test makes these waits short: `command_timeout_sec` of RCM becomes
+`--command-timeout` (20), and near the end of the copy the replica's node gets `--cpu-quota` (20)
+percent of one processor. It fills the first test database to `--size-mb`
+(1000). At the end it puts `rcm.json` and the quota back. Linux hosts only.
+
+| Scenario | What happens | Check |
+|---|---|---|
+| `verify` | one reinit; the check takes longer than the timeout | the RCM job is never `failed` and ends `ok`; a node from 2027.5.21 shows the percent of the check |
+| `queue` | reinits of two databases at once; the node runs one at a time | both jobs are never `failed` and end `ok` (needs `dbs prepare --count 2`) |
+| `lost` | RCM cannot reach the master's node (iptables) for longer than the timeout | the job becomes `failed`, then RCM takes it back; job and command end with the real result |
+
+```bash
+python tb.py test reinit_quiet
+python tb.py test reinit_quiet --scenarios verify --size-mb 2000 --cpu-quota 5
+```
+
 ## disasters
 
 Each scenario runs under load; after it the load stops and every replica must
