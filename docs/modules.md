@@ -135,7 +135,7 @@ HQbird 2.5/3.0 copy reads a copy of the source's replconf file, never the
 source's own. `hosts wipe` removes only a copy the test bed made (marker
 `.hqtb-instance`). The install also opens inbound rules for the node port
 and RCM 7443 (`hqtb-*`, removed by uninstall) and deletes a `hqbirdrcm`
-service of another folder, keeping the folder. Not run on a host yet.
+service of another folder, keeping the folder. Run on a Windows host on 2026-12-11.
 
 ## 30-dbs — test databases
 

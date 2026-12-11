@@ -48,16 +48,16 @@ function Isql([string]$db, [string]$sql) {
 switch ($p.Cmd) {
   "node-api" {
     $exe = Join-Path $NodeDir "hqclusternode.exe"
-    $a = @("api", (Arg $A "method" "GET"), (Arg $A "path" "/v1/status"), "-i", "-timeout-sec", (Arg $A "timeout" "60"),
+    $argv = @("api", (Arg $A "method" "GET"), (Arg $A "path" "/v1/status"), "-i", "-timeout-sec", (Arg $A "timeout" "60"),
            "-config", (Join-Path $NodeDir "node.json"), "-certs", (Join-Path $NodeDir "certs"))
-    if (Arg $A "addr") { $a += @("-addr", (Arg $A "addr")) }
+    if (Arg $A "addr") { $argv += @("-addr", (Arg $A "addr")) }
     $tmp = ""
     if (Arg $A "body_b64") {
       $tmp = [IO.Path]::GetTempFileName()
       [IO.File]::WriteAllBytes($tmp, [Convert]::FromBase64String((Arg $A "body_b64")))
-      $a += @("-body-file", $tmp)
+      $argv += @("-body-file", $tmp)
     }
-    try { $r = Invoke-Native $exe $a -Quiet } finally { if ($tmp) { Remove-Item -LiteralPath $tmp -Force } }
+    try { $r = Invoke-Native $exe $argv -Quiet } finally { if ($tmp) { Remove-Item -LiteralPath $tmp -Force } }
     if ($r.Code -ne 0) { [Console]::Error.WriteLine($r.Out); Die "api call failed (exit $($r.Code))" }
     # Pretty JSON: its line breaks are whitespace only, so joining the lines
     # keeps the document intact without a ConvertFrom/To-Json round trip.
@@ -226,10 +226,10 @@ order by 1;
     # PS 5.1 does not escape inner quotes for a native program: do it here.
     $hdr = "X-HQCluster-Segment: " + (ConvertTo-Json $meta -Compress)
     $exe = Join-Path $NodeDir "hqclusternode.exe"
-    $a = @("api", "POST", "/v1/peer/segments", "-i", "-addr", (Arg $A "addr"), "-config", (Join-Path $NodeDir "node.json"),
+    $argv = @("api", "POST", "/v1/peer/segments", "-i", "-addr", (Arg $A "addr"), "-config", (Join-Path $NodeDir "node.json"),
            "-certs", (Join-Path $NodeDir "certs"), "-body-file", $tmp, "-content-type", "application/octet-stream",
            "-H", ('"' + $hdr.Replace('"', '\"') + '"'))
-    try { $r = Invoke-Native $exe $a -Quiet } finally { Remove-Item -LiteralPath $tmp -Force }
+    try { $r = Invoke-Native $exe $argv -Quiet } finally { Remove-Item -LiteralPath $tmp -Force }
     if ($r.Code -ne 0) { [Console]::Error.WriteLine($r.Out); Die "peer push failed (exit $($r.Code))" }
     $out = ConvertFrom-Json (($r.Out -split "`r?`n") -join " ")
     $out | Add-Member -Force -NotePropertyName meta -NotePropertyValue $meta
