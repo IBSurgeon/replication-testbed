@@ -108,6 +108,40 @@ python tb.py test reinit_quiet
 python tb.py test reinit_quiet --scenarios verify --size-mb 2000 --cpu-quota 5
 ```
 
+## applied_noverbose
+
+A replica without `verbose_logging` (Firebird 4 and 5).
+
+A node before 2027.5.24 took the applied segment only from the
+`Segment N is replicated` lines of `replication.log`. Firebird writes them
+only with `verbose_logging = true`. A replica without it reported one number
+for ever: the master deleted nothing from `<db>.LogArch`, its data check
+never compared, `verify` waited until its timeout, and
+`retention_blocked_by_apply` blamed a replica that had applied everything.
+The fixed node also reads the number from Firebird's control file.
+
+The test turns `verbose_logging` off for one database on one replica and
+restarts Firebird there. At the end it puts the value back (`--keep-off`
+leaves it off, to run other tests without the verbose log). Linux hosts.
+
+| Step (`--steps`) | What happens | Check |
+|---|---|---|
+| `load` | a load of `--seconds` (180); every load is the one of `reinit_keyload` | `last_applied` in the master's ledger grows, reaches `last_acked` after the load; `replication.log` got no `is replicated` line for the database |
+| `retention` | the archive aged past `retention_days`, the master node restarted, `POST /v1/cleanuparchive` | the aged segments the replica applied are gone; `held_by` is not `peer_not_applied`; no `retention_blocked_by_apply` |
+| `verify` | `POST /v1/databases/{id}/verify` | passes |
+| `reinit` | a smooth reinit under a load of key changes, a writing transaction open for `--hold` (90) seconds before it | succeeded, no apply alert, rows and the fingerprint of `TB_KEYLOAD` match: the control file the reinit wrote did not count as applied |
+| `reinit-restart` | the same, the replica's node restarts right after the reinit | the same |
+| `pending` | a parameter changed on the replica, a short load | the node still says `pending_restart` until Firebird restarts |
+| `restart` | the replica's node restarts | `last_applied` and the replica's `last_segment_number` do not go down |
+
+With a replica node before the fix the steps `load` and `retention` fail.
+
+```bash
+python tb.py test applied_noverbose
+python tb.py test applied_noverbose --steps load,retention,verify --seconds 120
+python tb.py test applied_noverbose --keep-off     # then: test datacheck, test reinit_keyload
+```
+
 ## disasters
 
 Each scenario runs under load; after it the load stops and every replica must
