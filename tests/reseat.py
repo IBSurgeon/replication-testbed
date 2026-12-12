@@ -942,10 +942,13 @@ def case_seg1(t, a, res):
             dc, db_ = t.digest(c), t.digest(to)
             if not (dc and db_ and all(dc.get(k) == v for k, v in db_.items() if v[0])):
                 silent.append(rec.get("state"))
-        gap = gap or [x.get("code") for x in t.alerts(to, "master") if "gap" in str(x.get("code", ""))]
+        # A node from 2027.5.20 replaces sequence_gap with segment_unavailable
+        # once the segment is gone for a minute (the pair then needs a reinit).
+        gap = gap or [x.get("code") for x in t.alerts(to, "master")
+                      if "gap" in str(x.get("code", "")) or x.get("code") == "segment_unavailable"]
         time.sleep(15)
     check(res, f"seg1: {to} halts its pair with {c} with a gap (no segment 2 in place of 1)",
-          {"gap alert": bool(gap)}, alerts=gap)
+          {"gap or segment_unavailable alert": bool(gap)}, alerts=gap)
     check(res, f"seg1: {c} applies nothing of the new GUID and is never IN_SYNC with other data",
           {"applied 0": applied == 0, "no silent divergence": not silent},
           applied=applied, state=t.record(c).get("state"))
