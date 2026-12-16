@@ -216,6 +216,15 @@ def save(path, doc):
     os.chmod(tmp, st.st_mode & 0o7777)
     os.chown(tmp, st.st_uid, st.st_gid)
     os.replace(tmp, path)
+def plain(v):
+    # The node keeps the password as "base64:..." from 10 minutes after its
+    # start. Compare the password, not the form: a rewrite restarts the node.
+    if isinstance(v, str) and v.startswith("base64:"):
+        try:
+            return base64.b64decode(v[len("base64:"):].strip()).decode("utf-8")
+        except ValueError:
+            return None
+    return v
 cfg_path, node_path = os.environ["CFG"], os.environ["NODE_JSON"]
 if pw and os.path.isfile(cfg_path):
     cfg = json.load(open(cfg_path, encoding="utf-8"))
@@ -229,7 +238,7 @@ if pw and os.path.isfile(cfg_path):
 if pw and os.path.isfile(node_path):
     doc = json.load(open(node_path, encoding="utf-8"))
     fb = doc.get("firebird") or {}
-    if str(fb.get("user") or "SYSDBA").upper() == "SYSDBA" and fb.get("password") != pw:
+    if str(fb.get("user") or "SYSDBA").upper() == "SYSDBA" and plain(fb.get("password")) != pw:
         fb["password"] = pw
         doc["firebird"] = fb
         save(node_path, doc)
