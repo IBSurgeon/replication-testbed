@@ -499,6 +499,37 @@ tables of the test's own (`TB_PUB_ON`, `TB_PUB_OFF`, dropped at the end):
 python tb.py test pubtables [--db DB_ID] [--minutes 2]
 ```
 
+On a node with publication modes (protocol minor 39) the test switches the
+database to the mode `keyed` for its run and puts the mode back at the end.
+
+## pubmode
+
+hqcluster-node protocol minor 39: the publication modes `all` (every table,
+a new table joins by itself, as HQbird 2024) and `keyed` (only tables with a
+key). Firebird 4/5; skipped on HQbird 2.5/3.0 and on a node that sends no
+mode. On one test database, with tables of the test's own (`TB_PM_*`,
+dropped at the end):
+
+| Step | What |
+|---|---|
+| `all` | `PUT .../publication/mode {"mode":"all"}`: a dry run changes nothing, the change runs the same number of statements, the mode is saved; a new table with a key and one without are published with no sync and their rows reach the replicas |
+| `keyless` | `UPDATE` and `DELETE` of the table without a key: the replica goes on, `skipped_upddel_records` grows, the replica keeps the rows the master deleted |
+| `skipoff` | `skip_upddel_without_pk = false` on a replica: alert `replica_keyless_not_skipped`; `true` again: the alert clears, rows arrive |
+| `exclude` | a table the operator took out gets no rows in the mode `all`, and a sync keeps it out |
+| `verify` | a verify over the published tables passes and leaves the table without a key out |
+| `reinit` | a reinit keeps the publication and the mode |
+| `keyed` | the table without a key leaves the publication; a new table is not published (alert `master_tables_unpublished`); one made with `ENABLE PUBLICATION` is; a sync publishes the late table and names it (`widened`, alert `publication_widened`) |
+| `back` | `keyed` to `all`: the operator's list is kept, the replica generation is the same |
+| `rule` | another test database with no saved mode: one an older node synced is `keyed`; after `INCLUDE ALL` it is `all`; the first sync saves the mode. Skipped when every database has a saved mode |
+| `rcm` | the same call through RCM (dry run, `bad_mode`), and the mode in `GET /v1/databases` |
+
+The step `keyed` sets `limits.publication_check_interval_sec` of the master
+to 60 and restarts the node service, and puts the value back at the end.
+
+```bash
+python tb.py test pubmode [--db DB_ID] [--steps all,keyless,...] [--keep]
+```
+
 ## replicakeep
 
 hqcluster-node 2027.4.4, plan item N7. Per replica: `databases.recursive`

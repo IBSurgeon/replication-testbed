@@ -63,6 +63,7 @@ python tb.py test noseq                      # a replica recreated by hand witho
 python tb.py test replconfdate               # HQbird 2.5/3.0: the replconf valid date (default, auto-activation, fbagent date, expiry, old plugin); moves a replica's clock
 python tb.py test upgrade --old-dist DIR     # 2027.1.x -> this build over its state (fresh install or last)
 python tb.py test pubtables                  # node 2027.4.4: publication per table, on/off, syncs under load (4.0/5.0)
+python tb.py test pubmode                    # node minor 39: publication modes all and keyed, tables without a key (4.0/5.0)
 python tb.py test replicakeep                # node 2027.4.4: a replica keeps its reinit copies with recursive=false
 python tb.py test forceenroll                # node minor 34: Force enroll, Force as new replica, Reset journal through RCM (all engines)
 python tb.py test reinitroot                 # node 2027.4.4: a missing databases root named and created (prepare)

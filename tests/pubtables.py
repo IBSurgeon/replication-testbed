@@ -92,6 +92,12 @@ def run(cl, a):
     reps = pick_replicas(cl, a.replicas)
     rpath = {r: cl.replica_path(r, path) for r in reps}
     tag = "pubtables"
+    # A node of protocol minor 39 has publication modes; this test is about
+    # the mode keyed (a sync publishes exactly the tables with a key).
+    _, doc0 = cl.api(m, "GET", f"/v1/databases/{db_id}/publication/tables")
+    mode0 = (doc0 or {}).get("mode")
+    if mode0 == "all":
+        cl.api(m, "PUT", f"/v1/databases/{db_id}/publication/mode", {"mode": "keyed"})
     try:
         # 1. The test's own tables; the sync publishes them (auto-enable is off).
         sql(cl, m, path, f"recreate table {ON} (ID integer not null primary key, V varchar(10));\n"
@@ -184,6 +190,8 @@ def run(cl, a):
         try:
             put_disabled(cl, db_id, [])
             cl.api(m, "PUT", f"/v1/databases/{db_id}/publication/state", {"enabled": True}, check_status=False)
+            if mode0 == "all":
+                cl.api(m, "PUT", f"/v1/databases/{db_id}/publication/mode", {"mode": "all"}, check_status=False)
         except TbError as e:
             log(f"cleanup: {e}")
     return res.finish()
