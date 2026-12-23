@@ -690,14 +690,19 @@ class Svc(SW.Stand):
         return out.strip()
 
     def validate(self, host):
-        """Firebird's online validation of the service file: "" when clean."""
+        """Firebird's online validation of the service file: what it found (""
+        when clean) and the orphan back versions. Those are old versions of
+        records nothing refers to, left when a file was caught in the middle
+        of garbage collection (a restart, nbackup -L): space, not damage."""
         n = self.tb(host)
         fb = self.cl.h(n)["firebird"]
         _, out = self.raw(host, f"{self.isc(host)} {fb['root']}/bin/fbsvcmgr localhost/{self.cl.fb_port(n)}:service_mgr "
                                 f"action_validate dbname {self.paths[host]} 2>&1", timeout=600, check=False)
+        orphans = [x.split("Warning:")[-1].strip() for x in out.splitlines() if "orphan backversions" in x]
+        out = "\n".join(x for x in out.splitlines() if "orphan backversions" not in x)
         bad = [x.strip() for x in out.splitlines()
                if re.search(r"error|warning|corrupt|wrong|missing", x, re.I) and not re.search(r"\b0 errors? found", x)]
-        return "" if out.strip() and not bad else ("; ".join(bad[:3]) or "no output")
+        return ("" if out.strip() and not bad else ("; ".join(bad[:3]) or "no output")), orphans
 
     def isc(self, host):
         """The Firebird login as environment variables of a shell command."""
@@ -1049,8 +1054,9 @@ def case_cycle(t, a, res):
             return
         if state == "NEEDS_REINIT" and not t.repair(res, f"cycle {i}", c):
             return
-    bad = {h: t.validate(h) for h in t.hosts}
-    check(res, "cycle: online validation of the three files", {f"{h} clean": not v for h, v in bad.items()}, found=bad)
+    got = {h: t.validate(h) for h in t.hosts}
+    check(res, "cycle: online validation of the three files", {f"{h} clean": not v[0] for h, v in got.items()},
+          found={h: v[0] for h, v in got.items()}, orphan_backversions={h: v[1] for h, v in got.items()})
 
 
 # --------------------------------------------------------------- negatives --
