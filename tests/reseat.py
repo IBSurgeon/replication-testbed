@@ -64,10 +64,24 @@ online validation. The cases of A alone:
               host: without -restart-third-firebird C is bound and waits for a
               restart of Firebird (HQbird 2.5 and 3.0), with it RCM restarts
               it; the second service's data stay equal too
+  idle        two switchovers one after another and nobody writes to the
+              database between them (with --second: the other service switches
+              between them too and restarts Firebird): both ok, no copy, files
+              equal
   oldnode     the old master's host runs an older node (hqclusternode.stable
               beside the binary): RCM makes a full copy, files equal
+  oldhang     Firebird of A answers nobody after the quiesce (SIGSTOP; gfix
+              -shut full leaves it so now and then): the node restarts it and
+              goes on, no copy, files equal
   oldrcm      RCM is killed while the step rejoin_reseat runs: it goes on
               after its start; A bound in place, no copy
+
+  fullcopy    --copies full copies (standard reinit) from the master to the two
+              replicas in turn, under load: files equal. nbackup -L can come
+              between the journal write of a commit and its mark in the
+              database; HQbird 2.5 and 3.0 then lost the row on the replica
+              with no error (node 2027.5.26 and older). The number of locks
+              the node took again is in the results
 
 Each negative case is one switchover to the next host of the cycle; C is the
 host that is neither the master nor the target. When RCM does not bring C
@@ -92,9 +106,9 @@ from . import switchover as SW
 
 HELP = "switchover keeps the third replica: reseat in place, negative cases (RCM service of three hosts, under load)"
 
-CASES = ["setup", "cycle", "behind", "seg1", "kill", "noagent", "nolink",
-         "oldkill", "oldknock", "oldwritten", "oldnoagent", "oldreinit", "oldrcm", "oldtrigger", "oldsegments",
-         "othermaster", "oldnode"]
+CASES = ["setup", "fullcopy", "cycle", "behind", "seg1", "kill", "noagent", "nolink",
+         "oldkill", "oldknock", "oldwritten", "oldnoagent", "oldhang", "oldreinit", "oldrcm", "oldtrigger", "oldsegments",
+         "othermaster", "idle", "emptyarch", "enroll", "oldnode"]
 TAG = "reseat"
 # Where to kill C's node, with the line that marks the point in its state
 # journal (journal.jsonl) or its file audit (db-file-ops.jsonl).
@@ -194,6 +208,21 @@ while [ "$(date +%s)" -lt "$END" ]; do
 done
 """
 
+WATCH_SHUT = r"""#!/bin/sh
+# tb reseat: stop the Firebird processes 2 s after the database is in full
+# shutdown (the end of the quiesce), as when Firebird answers nobody.
+# $1 gstat  $2 database path  $3 seconds to give up
+END=$(($(date +%s) + $3))
+while [ "$(date +%s)" -lt "$END" ]; do
+  if "$1" -h "$2" 2>/dev/null | grep -qi "full shutdown"; then
+    sleep 2
+    for n in firebird fb_smp_server fbserver; do pkill -STOP -x $n; done
+    exit 0
+  fi
+  sleep 0.2
+done
+"""
+
 WATCH_SEG1 = r"""#!/bin/sh
 # tb reseat: delete segment 1 of the new master's GUID from its archive.
 # $1 replication.conf  $2 database path  $3 seconds to give up
@@ -215,6 +244,9 @@ echo "$(date +%s) gave up" > /tmp/tb-reseat-seg1.hit
 
 
 def add_args(p):
+    p.add_argument("--copies", type=int, default=6, help="fullcopy: full copies under load, to the two replicas in turn")
+    p.add_argument("--load-conns", default="2:4", help="fb-loadgen connections, from:to")
+    p.add_argument("--load-think", type=int, default=50, help="fb-loadgen pause between statements, ms")
     p.add_argument("--only", default="", help="comma list of: " + ",".join(CASES) + " (default all but setup)")
     p.add_argument("--paths-differ", action="store_true",
                    help="setup: another folder for the service file on each host")
@@ -487,7 +519,7 @@ class Svc(SW.Stand):
             self.load_stop()
             try:
                 self.cl.module(self.load_host, "50-load", "start",
-                               {"dsn": dsn, "mode": "write", "conns": "2:4", "think_ms": 50, "extended": False,
+                               {"dsn": dsn, "mode": "write", "conns": self.a.load_conns, "think_ms": self.a.load_think, "extended": False,
                                 "tag": TAG})
                 break
             except (TbError, RemoteError) as e:
@@ -763,9 +795,17 @@ class Svc(SW.Stand):
         suspect = False
         ok = False
         stuck = None
+        restarted = False
         while time.time() < end:
             rec = self.record(c)
             ap = self.applied(c)
+            # After a full copy on a host with another service's master nobody
+            # restarts Firebird: the node raises restart_required_after_reinit
+            # and the operator does it.
+            if rec.get("state") == "PENDING_RESTART" and self.a.restart_third and not restarted:
+                from tblib import ops
+                ops.restart_firebird(self.cl, self.tb(c), "test bed: the operator's restart after a full copy")
+                restarted = True
             st, job = self.node(b, "master", "GET", f"/v1/databases/{self.db}/reinit")
             if st == 200 and isinstance(job, dict) and job.get("phase") == "failed"                     and job.get("peer_id") == self.node_id(c, "replica") and "target_not_replica" in (job.get("error") or ""):
                 refused = job.get("error", "")[:300]
@@ -933,6 +973,15 @@ def case_setup(t, a, res):
         op = t.seed(a_host, h)
         check(res, f"setup: reinit {a_host} -> {h} at {t.paths[h]}", {"done": op.get("state") == "succeeded"},
               state=op.get("state"), error=op.get("error", ""))
+        time.sleep(15)
+        if t.record(h).get("state") == "PENDING_RESTART":
+            # Firebird of this host serves a master of another service: the
+            # node leaves the restart to the operator.
+            from tblib import ops
+            try:
+                ops.restart_firebird(t.cl, t.tb(h), "test bed: the operator's restart after the first copy")
+            except (TbError, RemoteError) as e:
+                log(f"restart: {e}")
     svc = {"alias": t.svc_id, "members": [
         {"host": h, "master_node": t.node_id(h, "master"), "replica_node": t.node_id(h, "replica"),
          "path": t.paths[h], "priority": 100 - 10 * i} for i, h in enumerate(t.hosts)],
@@ -1079,6 +1128,47 @@ def case_cycle(t, a, res):
 
 
 # --------------------------------------------------------------- negatives --
+def case_fullcopy(t, a, res):
+    master = t.master_host()
+    replicas = [h for h in t.hosts if h != master]
+    t.load_start(master)
+    t0, bad, busy, secs = time.time(), [], 0, []
+    for i in range(a.copies):
+        t1 = time.time()
+        r = t.reinit(master, replicas[i % 2])
+        secs.append(round(time.time() - t1))
+        if r["error"].startswith("reinit_busy_writers"):
+            # HQbird 2.5 and 3.0 under a load without pauses: refused, the
+            # replica keeps its old file.
+            busy += 1
+        elif r["state"] != "succeeded":
+            bad.append({"copy": i + 1, "to": replicas[i % 2], "error": r["error"][:300]})
+    commits = t.load_total() - t.load_total0
+    t.load_stop()
+    journal, _ = t.node_files(master, "master")
+    _, out = t.raw(master, f"grep -a reinit_lock_check {journal} | tail -400", check=False)
+    checks = []
+    for x in out.splitlines():
+        try:
+            d = json.loads(x)
+        except ValueError:
+            continue
+        if t.db in x and iso_epoch(d.get("ts") or d.get("at") or "") >= t0 - 1:
+            checks.append(d)
+    check(res, f"fullcopy: {a.copies} full copies from {master} under load", {"none failed": not bad, "one made": busy < a.copies},
+          failed=bad, refused_busy_writers=busy, seconds=secs, statements_per_s=round(commits / max(1, time.time() - t0)),
+          locked_again=len(checks), lock_checks=checks[-6:])
+    ok, s, det = t.files_equal(a.settle, master)
+    check(res, "fullcopy: three files equal", {"equal": ok}, seconds=s, **det)
+
+
+def iso_epoch(s):
+    try:
+        return time.mktime(time.strptime(s[:19], "%Y-%m-%dT%H:%M:%S")) - time.timezone
+    except ValueError:
+        return 0
+
+
 def case_behind(t, a, res):
     frm = t.master_host()
     to = t.next_host(frm)
@@ -1120,9 +1210,9 @@ def case_seg1(t, a, res):
             time.sleep(10)
     finally:
         t.raw(to, f"pkill -f '{script}' || true", check=False)
-    check(res, f"seg1: segment 1 of the new GUID deleted on {to}", {"deleted": ".journal-000000001" in hit},
+    check(res, f"seg1: segment 1 of the new GUID deleted on {to}", {"deleted": "-000000001" in hit},
           hit=hit.strip())
-    if not got or ".journal-000000001" not in hit:
+    if not got or "-000000001" not in hit:
         return
     _, to, c, doc, t0, _, guid = got
     # More load: segments 2.. of the new GUID are archived; then no load.
@@ -1454,7 +1544,9 @@ def case_othermaster(t, a, res):
             if t2.master_host() == c:
                 break
             t2.wait_ready(t2.next_host(t2.master_host()))
-            t2.switch(t2.next_host(t2.master_host()))
+            # Its replicas may need a restart too, and the first service's
+            # master may be on their host.
+            t2.switch(t2.next_host(t2.master_host()), "-restart-third-firebird")
         check(res, f"{case}: the master of {a.second} is on {c}", {"there": t2.master_host() == c})
         t.load_start(frm)
         t.wait_ready(to)
@@ -1473,8 +1565,108 @@ def case_othermaster(t, a, res):
             from tblib import ops
             ops.restart_firebird(t.cl, t.tb(c), "test bed: the restart the replica waits for")
         equal_after(t, a, res, case, to)
+        # Without a write since its own switchover the second service has no
+        # segment, and nothing shows that its replicas apply.
+        t2.load_start()
+        t2.load_stop()
         ok, secs, det = t2.files_equal(a.settle, t2.master_host())
         check(res, f"{case}: files of {a.second} equal", {"equal": ok}, seconds=secs, **det)
+
+
+def case_idle(t, a, res):
+    t.load_start()
+    t.wait_ready(t.next_host(t.master_host()))
+    time.sleep(a.load_sec)
+    t.load_stop()
+    t2 = None
+    if a.second:
+        t2 = Svc(t.cl, type(a)(**{**vars(a), "service": a.second}))
+        t2.attach()
+    for i in (1, 2):
+        frm = t.master_host()
+        to = t.next_host(frm)
+        c = next(h for h in t.hosts if h not in (frm, to))
+        t0 = time.time()
+        t.wait_ready(to)
+        waited = round(time.time() - t0)
+        ino, t0 = t.inode(frm), time.time()
+        rc, doc, took = t.switch(to, *(["-restart-third-firebird"] if a.restart_third else []))
+        save_doc(res, f"idle {i}", doc)
+        _, status, _ = SW.op_summary(doc)
+        third = t.third_of(doc, c)
+        check(res, f"idle {i}: {frm} -> {to}, third {c}, nobody writes", {
+            "status ok": status == "ok", "third done": third.get("result") == "done", "old master done": rejoin_of(doc).get("result") == "done"},
+            waited=waited, seconds=took, downtime_sec=downtime(doc), third=third, rejoin=rejoin_of(doc), warnings=(doc.get("warnings") or [])[-3:])
+        check_old(t, res, f"idle {i}", frm, doc, t0, ino, t.file_guid(to))
+        if t2 and i == 1:
+            t2.wait_ready(t2.next_host(t2.master_host()))
+            t2.switch(t2.next_host(t2.master_host()), "-restart-third-firebird")
+    equal_after(t, a, res, "idle", t.master_host())
+
+
+def case_emptyarch(t, a, res):
+    frm = t.master_host()
+    to = t.next_host(frm)
+    replicas = [h for h in t.hosts if h != frm]
+    t.load_start()
+    t.wait_ready(to)
+    time.sleep(a.load_sec)
+    t.load_stop()
+    arch, left = f"ls {t.paths[frm]}.LogArch 2>/dev/null | wc -l", -1
+    for i in range(3):
+        # The last segment is archived by journal_archive_timeout; the copies
+        # empty the archive.
+        time.sleep(70 if i == 0 else 20)
+        for h in replicas:
+            if not t.repair(res, "emptyarch", h):
+                return
+        end = time.time() + 60
+        while left != 0 and time.time() < end:
+            left = int(t.raw(frm, arch)[1].strip() or -1)
+            if left:
+                time.sleep(5)
+        if left == 0:
+            break
+    check(res, f"emptyarch: the archive of the master {frm} is empty", {"empty": left == 0}, left=left)
+    t.wait_ready(to)
+    ino, t0 = t.inode(frm), time.time()
+    rc, doc, took = t.switch(to, *(["-restart-third-firebird"] if a.restart_third else []))
+    save_doc(res, "emptyarch", doc)
+    _, status, _ = SW.op_summary(doc)
+    check(res, f"emptyarch: {frm} -> {to}, nobody writes", {"status ok": status == "ok", "old master done": rejoin_of(doc).get("result") == "done"},
+          seconds=took, downtime_sec=downtime(doc), rejoin=rejoin_of(doc), error=doc.get("error", ""), warnings=(doc.get("warnings") or [])[-3:])
+    if status != "ok":
+        return
+    check_old(t, res, "emptyarch", frm, doc, t0, ino, t.file_guid(to))
+    equal_after(t, a, res, "emptyarch", to)
+
+
+def case_enroll(t, a, res):
+    """The operator enrolls the folder again on the master nodes of the hosts
+    that hold the replicas; the replicas then get a full copy under load."""
+    master = t.master_host()
+    replicas = [h for h in t.hosts if h != master]
+    t.load_start(master)
+    time.sleep(a.load_sec)
+    for h in replicas:
+        _, mc = t.node(h, "master", "GET", "/v1/config")
+        root = (((mc or {}).get("config") or {}).get("databases") or {}).get("root", "")
+        if not root:
+            res.record(f"enroll: the master node of {h}", "SKIP", note="no databases.root")
+            continue
+        rc, text, _ = t.rcm("enroll-databases", "-node", t.node_id(h, "master"), "-root", root)
+        _, dbs = t.node(h, "master", "GET", "/v1/databases")
+        items = dbs.get("databases", dbs) if isinstance(dbs, dict) else dbs
+        taken = [d.get("db_id") for d in items or [] if d.get("path") == t.paths[h] and d.get("state") != "ORPHANED"]
+        check(res, f"enroll: the master node of {h} leaves the replica out", {"enrolled": rc == 0, "not taken": not taken},
+              taken=taken, answer="" if rc == 0 else text[-300:])
+        r = t.reinit(master, h)
+        check(res, f"enroll: a full copy to {h} under load",
+              {"made": r["state"] == "succeeded" or r["error"].startswith("reinit_busy_writers")}, error=r["error"][:300])
+    time.sleep(a.load_sec)
+    t.load_stop()
+    ok, secs, det = t.files_equal(a.settle, master)
+    check(res, "enroll: three files equal", {"equal": ok}, seconds=secs, **det)
 
 
 def node_binary(t, host, name):
@@ -1529,6 +1721,11 @@ def case_oldwritten(t, a, res):
     rc, op = t.rejoin(frm, "reinit")
     check(res, f"oldwritten: rejoin of {frm} with a copy", {"rc 0": rc == 0, "status ok": op.get("status") == "ok",
           "another file": t.inode(frm) != ino}, error=op.get("error", ""))
+    c = next(h for h in t.hosts if h not in (frm, to))
+    if t.third_of(doc, c).get("result") != "done":
+        # The segment with the row reached C before its pause: C is after S
+        # too, and in_place_only leaves it to the operator.
+        t.repair(res, "oldwritten", c)
     equal_after(t, a, res, "oldwritten", to)
 
 
@@ -1552,6 +1749,34 @@ def case_oldnoagent(t, a, res):
           error=op.get("error", ""), warnings=(op.get("warnings") or [])[-3:])
     check_old(t, res, "oldnoagent", frm, op, t0, ino, guid)
     equal_after(t, a, res, "oldnoagent", to)
+
+
+def case_oldhang(t, a, res):
+    frm = t.master_host()
+    t.load_start(frm)
+    t.wait_ready(t.next_host(frm))
+    count = f"cat {t.node_dir(frm, 'replica')}/logs/*.jsonl 2>/dev/null | grep -c replica_reseat_firebird_hangs"
+    _, before = t.raw(frm, count, check=False)
+    names = "firebird fb_smp_server fbserver"
+    root = t.cl.h(t.tb(frm))["firebird"]["root"]
+    # On the host itself: a command over ssh came after the node's restart of
+    # HQbird 2.5 and stopped the new process.
+    script = t.put_script(frm, "tb-reseat-shut.sh", WATCH_SHUT)
+    t.raw(frm, f"nohup setsid sh {script} {root}/bin/gstat {t.paths[frm]} 900 >/dev/null 2>&1 < /dev/null &")
+    try:
+        frm, to, doc, t0, ino, guid = old_switch(t, res, "oldhang", "in_place_only")
+    finally:
+        t.raw(frm, f"pkill -f '{script}' || true", check=False)
+    _, after = t.raw(frm, count, check=False)
+    _, state = t.raw(frm, f"for n in {names}; do ps -o stat= -C $n; done", check=False)
+    conds = {"Firebird runs": bool((state or "").strip()) and "T" not in state}
+    _, ods = t.raw(to, f"{root}/bin/gstat -h {t.paths[to]} 2>/dev/null | grep 'ODS version'", check=False)
+    if not re.search(r"\s1[12]\b", ods or ""):
+        # HQbird 2.5 and 3.0 restart Firebird before the first command.
+        conds["the node saw the hang"] = int((after or "0").strip() or 0) > int((before or "0").strip() or 0)
+    check(res, f"oldhang: the Firebird of {frm} that answered nobody was restarted", conds, processes=(state or "").split())
+    check_old(t, res, "oldhang", frm, doc, t0, ino, guid)
+    equal_after(t, a, res, "oldhang", to)
 
 
 def case_oldreinit(t, a, res):
@@ -1585,14 +1810,13 @@ def case_oldrcm(t, a, res):
         ops = [o for o in (doc or {}).get("operations") or [] if o.get("kind") == "switchover"
                and o.get("created_at", "") >= since]
         op = max(ops, key=lambda o: o.get("created_at", ""), default={})
-        if op.get("status") not in ("running", "", None) and op.get("id"):
+        if op.get("status") not in ("running", "", None):
             break
         time.sleep(5)
-    _, _, full = t.rcm("operations", "show", "-id", op.get("id", ""))
-    doc = full or op
+    doc = op
     save_doc(res, "oldrcm", doc)
     check(res, f"oldrcm: {frm} -> {to}, RCM killed in rejoin_reseat, the operation goes on", {
         "status ok": doc.get("status") == "ok", f"the master is {to}": t.master_host() == to},
-        op=op.get("id"), warnings=(doc.get("warnings") or [])[-4:], resumed=doc.get("resumed", ""))
+        op=op.get("operation_id"), warnings=(doc.get("warnings") or [])[-4:])
     check_old(t, res, "oldrcm", frm, doc, t0, ino, t.file_guid(to))
     equal_after(t, a, res, "oldrcm", to)

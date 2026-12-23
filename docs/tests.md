@@ -811,6 +811,7 @@ next to `results.json` (`op-<case>.json`).
 | Case | What it proves |
 |---|---|
 | `setup` | makes the service `--service` from db1 of `dbs prepare --count 1 --no-seed` (enrolled on the master node when the easy install left it no `databases.root`): the master node's `databases.root` on every replica node (RCM's `exclude_donor` needs it; the one on the master host leaves out the master's file, as after a promote), the same folders on the other hosts with the master's owner and mode, the links master -> replica between every two hosts, a reinit straight from the master node to the replica node of each at the service path (an RCM reinit puts a new replica under `{root}/{source node}/{rel}`), `services put` with the three members. Skipped when the service exists |
+| `fullcopy` | `--copies` (6) full copies from the master to the two replicas in turn, under load (`--load-conns`, `--load-think`): the three files are equal. On HQbird 2.5 and 3.0 a node up to 2027.5.26 lost a row here with no error, when `nbackup -L` came between the journal write of a commit and its mark in the database. `locked_again` in the results is how many locks the node took again |
 | `cycle` | `--rounds` (40) switchovers A->B->C->A under load. After each: the operation `ok` at the next epoch, step `reseat_replicas` done, C of class `ready` with the result `done`, no reinit of C in its node's file audit, C's control file names B's GUID; after `--load-sec` s of load on B and with the load stopped, the three files are equal and C applied segments of B's GUID from segment 1 (no "Required segment" in `replication.log`); C is not `NEEDS_REINIT` and has no `replication_guid_mismatch` alert. A Firebird restart the reseat asks for (audit reason `reinit_load_conf`) is not a reinit. A replica left `NEEDS_REINIT` gets a reinit from the master (row `repair`), so that the next round can switch to it |
 | `behind` | the shipping A -> C is paused before the switchover (`/v1/shipping/pause`): C is behind at `apply`, class `behind`, the switchover `ok`, RCM reinits C after the operation (result `reinit`); files equal |
 | `seg1` | segment 1 of B's GUID is deleted on B before it reaches C: B halts the pair with a gap (alert `sequence_gap`; a node from 2027.5.20 replaces it with `segment_unavailable` after a minute), C applies nothing of B's GUID and is never `IN_SYNC` with other data; the test reinits C (and A when A missed it too); files equal |
@@ -836,9 +837,13 @@ only with the operator's consent. The cases of A alone:
 | `oldtrigger` | the database has an ON CONNECT trigger that writes a row when nbackup connects: the switchover writes no such row, files equal (needs a node that runs `nbackup -L -T`) |
 | `oldsegments` | the next master still has the segments of its last time as the master (old GUID, higher numbers), and its node restarted while the file was a replica: the new segments reach both replicas at once, files equal. Needs some cycles before it |
 | `othermaster` | a second service (`--second`) has its master on C's host. Without `-restart-third-firebird` C is bound in place and waits for a restart of Firebird on HQbird 2.5 and 3.0 (`waits_restart`); with it RCM restarts Firebird. Files of both services equal |
+| `idle` | two switchovers one after another, nobody writes to the database between them; with `--second` the other service switches between them and restarts Firebird: both `ok`, nothing copied, files equal |
+| `emptyarch` | the load stops, both replicas get a full copy, so the archive of the master is empty; then a switchover: `ok`, the old master bound in place, files equal |
+| `enroll` | the operator enrolls the folder again on the master nodes of the replicas' hosts: the replicas are not taken as masters; after a full copy under load the files are equal |
 | `oldnode` | the old master's host runs an older node (`hqclusternode.stable` beside the binary): RCM makes a full copy, files equal |
 | `oldwritten` | somebody opens A after the quiesce and commits a row, `-rejoin-mode in_place_only`: refused with `written_after_s`, no copy; `rejoin -rejoin-mode reinit` copies; files equal |
 | `oldnoagent` | fbagent on A is stopped after the quiesce, `in_place_only`: refused with `fbagent_required`, no copy; fbagent back, `rejoin -rejoin-mode in_place_only` goes on in place |
+| `oldhang` | Firebird on A answers nobody after the quiesce (SIGSTOP; `gfix -shut full` leaves it so now and then), `in_place_only`: the node restarts it and goes on, A bound in place, files equal |
 | `oldreinit` | `-rejoin-mode reinit`: A gets a full copy, nothing is bound in place |
 | `oldrcm` | RCM is killed while `rejoin_reseat` runs: it goes on after its start, A bound in place |
 
@@ -868,7 +873,7 @@ python tb.py dbs prepare --count 1 --no-seed
 python tb.py test reseat --only setup --service st3
 python tb.py test reseat --only cycle --rounds 40
 python tb.py test reseat --only behind,seg1,kill,noagent,nolink [--third-wait 30] [--kill-points fixup,conf]
-python tb.py test reseat --only oldkill,oldknock,oldwritten,oldnoagent,oldreinit,oldrcm,oldtrigger,oldsegments
+python tb.py test reseat --only oldkill,oldknock,oldwritten,oldnoagent,oldhang,oldreinit,oldrcm,oldtrigger,oldsegments
 ```
 
 ## forceenroll
