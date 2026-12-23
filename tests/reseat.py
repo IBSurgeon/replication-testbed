@@ -55,6 +55,11 @@ online validation. The cases of A alone:
               with fbagent_required, no copy; fbagent back; 'rejoin
               -rejoin-mode in_place_only' goes on in place; files equal
   oldreinit   -rejoin-mode reinit: A gets a full copy, nothing is bound
+  oldtrigger  the database has an ON CONNECT trigger that writes a row when
+              nbackup connects: no such row in one file only, files equal
+  oldsegments the next master still has the segments of its last time as the
+              master, and its node restarted while the file was a replica: the
+              new segments reach both replicas at once, files equal
   oldrcm      RCM is killed while the step rejoin_reseat runs: it goes on
               after its start; A bound in place, no copy
 
@@ -81,7 +86,7 @@ from . import switchover as SW
 HELP = "switchover keeps the third replica: reseat in place, negative cases (RCM service of three hosts, under load)"
 
 CASES = ["setup", "cycle", "behind", "seg1", "kill", "noagent", "nolink",
-         "oldkill", "oldknock", "oldwritten", "oldnoagent", "oldreinit", "oldrcm"]
+         "oldkill", "oldknock", "oldwritten", "oldnoagent", "oldreinit", "oldrcm", "oldtrigger", "oldsegments"]
 TAG = "reseat"
 # Where to kill C's node, with the line that marks the point in its state
 # journal (journal.jsonl) or its file audit (db-file-ops.jsonl).
@@ -184,9 +189,10 @@ WATCH_SEG1 = r"""#!/bin/sh
 # $1 replication.conf  $2 database path  $3 seconds to give up
 T0=$(date +%s); END=$((T0 + $3))
 while [ "$(date +%s)" -lt "$END" ]; do
-  D=$(awk -v db="$2" '{gsub(/"/, "")} $1 == "database" {cur = $3} $1 == "journal_archive_directory" && cur == db {print $3; exit}' "$1")
+  D=$(awk -v db="$2" '{gsub(/"/, "")} $1 == "database" {cur = $3} $1 == "journal_archive_directory" && cur == db {print $3; exit}' "$1" 2>/dev/null)
+  [ -n "$D" ] || D="$2.LogArch"  # HQbird 2.5 and 3.0
   if [ -n "$D" ] && [ -d "$D" ]; then
-    for f in "$D"/*.journal-000000001; do
+    for f in "$D"/*.journal-000000001 "$D"/*.arch-000000001; do
       [ -e "$f" ] || continue
       [ "$(stat -c %Y "$f")" -ge "$T0" ] || continue
       rm -f "$f" && echo "$(date +%s) $f" > /tmp/tb-reseat-seg1.hit && exit 0
@@ -200,6 +206,8 @@ echo "$(date +%s) gave up" > /tmp/tb-reseat-seg1.hit
 
 def add_args(p):
     p.add_argument("--only", default="", help="comma list of: " + ",".join(CASES) + " (default all but setup)")
+    p.add_argument("--paths-differ", action="store_true",
+                   help="setup: another folder for the service file on each host")
     p.add_argument("--service", default="st3", help="RCM service id (setup makes it)")
     p.add_argument("--rounds", type=int, default=40, help="cycle: number of switchovers")
     p.add_argument("--third-wait", type=int, default=0,
@@ -273,19 +281,16 @@ class Svc(SW.Stand):
         self.load_host = a.load_host or cl.cfg.rcm_host
         self.load_total0 = 0
         self.load_on = ""
-        self.path = ""
-        self.db = ""
+        self.paths = {}  # host name: path of the service file there
+        self.db = ""     # the db_id of the master's file; the replicas' records have it too
         self.last_op = ""
         self._files = {}
 
     def attach(self):
-        """The service's path and db_id, from RCM."""
-        s = self.service()
-        paths = {m.get("path") for m in s.get("members", [])}
-        hosts = [m["host"] for m in s.get("members", [])]
-        if len(paths) != 1 or sorted(hosts) != sorted(self.hosts):
-            raise TbError(f"service {self.svc_id}: needs the three hosts {self.hosts} on one path; has {hosts} {sorted(paths)}")
-        self.path = paths.pop()
+        """The service's paths and db_id, from RCM."""
+        self.paths = {m["host"]: m.get("path") for m in self.service().get("members", [])}
+        if sorted(self.paths) != sorted(self.hosts) or not all(self.paths.values()):
+            raise TbError(f"service {self.svc_id}: needs the three hosts {self.hosts} with a path each; has {self.paths}")
         self.db = self.where()["master"]["db_id"]
 
     # --- names ------------------------------------------------------------
@@ -391,7 +396,7 @@ class Svc(SW.Stand):
     def digest(self, host):
         """{table: (keyed, rows, hash)} of the service file on host."""
         n = self.tb(host)
-        r = self.cl.hostctl(n, "sql", {"db": self.path, "sql_b64": base64.b64encode(DIGEST_SQL.encode()).decode()},
+        r = self.cl.hostctl(n, "sql", {"db": self.paths[host], "sql_b64": base64.b64encode(DIGEST_SQL.encode()).decode()},
                             check=False) or {}
         if not r.get("ok"):
             return None
@@ -460,7 +465,7 @@ class Svc(SW.Stand):
             return
         master = master or self.master_host()
         n = self.tb(master)
-        dsn = f"{self.addr(master)}/{self.cl.fb_port(n)}:{self.path}"
+        dsn = f"{self.addr(master)}/{self.cl.fb_port(n)}:{self.paths[master]}"
         # A busy lab host may time out fb-loadgen's first query (it exits
         # early): try three times before the run stops.
         for i in range(3):
@@ -543,6 +548,8 @@ class Svc(SW.Stand):
                 doc = full
         if rc != 0 and not doc:
             doc = {"error": text[-400:]}
+        # With another path on each host the db_id changes with the master.
+        self.db = (self.where().get("master") or {}).get("db_id") or self.db
         return rc, doc or {}, took
 
     def quiesce_started(self, t0, step="quiesce", timeout=60):
@@ -628,7 +635,7 @@ class Svc(SW.Stand):
         and the service needs the same path on every host. Returns
         {state, phase, error, operation_id}."""
         body = {"to": self.node_id(to, "replica"), "mode": "standard", "ignore_window": True, "allow_restart": True,
-                "hold_on_long_transactions": True, "target_path": self.path}
+                "hold_on_long_transactions": True, "target_path": self.paths[to]}
         if overwrite:
             body["overwrite_non_replica"] = True
         st, job0 = self.node(frm, "master", "GET", f"/v1/databases/{self.db}/reinit")
@@ -657,7 +664,7 @@ class Svc(SW.Stand):
         form the node uses. gstat of HQbird 2.5 and 3.0 (ODS 11 and 12) prints
         the bytes in another order."""
         root = self.cl.h(self.tb(host))["firebird"]["root"]
-        _, out = self.raw(host, f"{root}/bin/gstat -h {self.path} 2>/dev/null | grep 'Database GUID\\|ODS version'", check=False)
+        _, out = self.raw(host, f"{root}/bin/gstat -h {self.paths[host]} 2>/dev/null | grep 'Database GUID\\|ODS version'", check=False)
         m = re.search(r"Database GUID:\s*\{?([0-9A-Fa-f-]{36})\}?", out or "")
         g = norm_guid(m.group(1)) if m else ""
         if g and re.search(r"ODS version\s+1[12]\b", out):
@@ -667,7 +674,7 @@ class Svc(SW.Stand):
 
     def inode(self, host):
         """Inode of the service file: a reinit puts another file there."""
-        _, out = self.raw(host, f"stat -c %i {self.path}", check=False)
+        _, out = self.raw(host, f"stat -c %i {self.paths[host]}", check=False)
         return out.strip()
 
     def validate(self, host):
@@ -675,7 +682,7 @@ class Svc(SW.Stand):
         n = self.tb(host)
         fb = self.cl.h(n)["firebird"]
         _, out = self.raw(host, f"{self.isc(host)} {fb['root']}/bin/fbsvcmgr localhost/{self.cl.fb_port(n)}:service_mgr "
-                                f"action_validate dbname {self.path} 2>&1", timeout=600, check=False)
+                                f"action_validate dbname {self.paths[host]} 2>&1", timeout=600, check=False)
         bad = [x.strip() for x in out.splitlines()
                if re.search(r"error|warning|corrupt|wrong|missing", x, re.I) and not re.search(r"\b0 errors? found", x)]
         return "" if out.strip() and not bad else ("; ".join(bad[:3]) or "no output")
@@ -834,7 +841,11 @@ def case_setup(t, a, res):
                 raise
             st = "none on this engine"
         res.record("setup: db1 enrolled on the master node", "PASS", root=root, publication=st)
-    t.path, t.db = dbs[0]["path"], dbs[0]["db_id"]
+    path, t.db = dbs[0]["path"], dbs[0]["db_id"]
+    t.paths = {h: path for h in t.hosts}
+    if a.paths_differ:
+        for i, h in enumerate(t.hosts[1:], 2):
+            t.paths[h] = posixpath.join(f"{posixpath.dirname(path)}_h{i}", posixpath.basename(path))
     # The replica node of every host scans the master node's folder (RCM's
     # exclude_donor needs a databases.root on the donor); the one on the
     # master host leaves out the master's file, as after a promote.
@@ -842,7 +853,7 @@ def case_setup(t, a, res):
     root = (((mc or {}).get("config") or {}).get("databases") or {}).get("root", "")
     if not root:
         raise TbError(f"{t.node_id(a_host, 'master')} has no databases.root")
-    rel = posixpath.relpath(t.path, root)
+    rel = posixpath.relpath(path, root)
     for h in t.hosts:
         body = {"root": root, "recursive": True, "template": "*.fdb"}
         if h == a_host:
@@ -868,22 +879,24 @@ def case_setup(t, a, res):
     res.record("setup: links master -> replica between every two hosts", "PASS", added=len(missing))
     # The same folders on the other hosts, from the root down, owned as on
     # the master (the replica node probes that it may write in the root).
-    d = posixpath.dirname(t.path)
-    dirs = [root]
-    for part in posixpath.relpath(d, root).split("/"):
-        dirs.append(posixpath.join(dirs[-1], part))
-    for x in dirs:
+    def chain(p):
+        out = [root]
+        for part in posixpath.relpath(posixpath.dirname(p), root).split("/"):
+            out.append(posixpath.join(out[-1], part))
+        return out
+    for i, x in enumerate(chain(path)):
         _, own = t.raw(a_host, f"stat -c '%U:%G %a' {x}")
         owner, mode = own.split()
         for h in t.hosts[1:]:
-            t.raw(h, f"mkdir -p {x} && chown {owner} {x} && chmod {mode} {x}")
+            y = chain(t.paths[h])[i]
+            t.raw(h, f"mkdir -p {y} && chown {owner} {y} && chmod {mode} {y}")
     for h in t.hosts[1:]:
         op = t.seed(a_host, h)
-        check(res, f"setup: reinit {a_host} -> {h} at {t.path}", {"done": op.get("state") == "succeeded"},
+        check(res, f"setup: reinit {a_host} -> {h} at {t.paths[h]}", {"done": op.get("state") == "succeeded"},
               state=op.get("state"), error=op.get("error", ""))
     svc = {"alias": t.svc_id, "members": [
         {"host": h, "master_node": t.node_id(h, "master"), "replica_node": t.node_id(h, "replica"),
-         "path": t.path, "priority": 100 - 10 * i} for i, h in enumerate(t.hosts)],
+         "path": t.paths[h], "priority": 100 - 10 * i} for i, h in enumerate(t.hosts)],
         "policy": {"auto_failover": False, "max_data_loss_sec": 30, "failover_delay_sec": 90,
                    "min_interval_sec": 3600, "fence_mode": "route"}}
     fd, tmp = tempfile.mkstemp(prefix="tb-svc-", suffix=".json")
@@ -1054,7 +1067,7 @@ def case_seg1(t, a, res):
     t.wait_ready(to)
     root = t.cl.h(t.tb(to))["firebird"]["root"]
     script = t.put_script(to, "tb-reseat-seg1.sh", WATCH_SEG1)
-    t.raw(to, f"rm -f /tmp/tb-reseat-seg1.hit; nohup setsid sh {script} {root}/replication.conf {t.path} 900 "
+    t.raw(to, f"rm -f /tmp/tb-reseat-seg1.hit; nohup setsid sh {script} {root}/replication.conf {t.paths[to]} 900 "
               f">/dev/null 2>&1 < /dev/null &")
     hit = ""
     try:
@@ -1283,7 +1296,7 @@ def make_probe(t, frm):
     t.raw(frm, f"echo \"set term ^; execute block as begin if (not exists(select 1 from rdb\\$relations where "
                f"rdb\\$relation_name = 'TB_RESEAT_PROBE')) then execute statement "
                f"'create table tb_reseat_probe (id integer not null primary key)'; end^ set term ;^ commit;\" | "
-               f"{t.isc(frm)} {root}/bin/isql -q -b {t.addr(frm)}/{t.cl.fb_port(t.tb(frm))}:{t.path}")
+               f"{t.isc(frm)} {root}/bin/isql -q -b {t.addr(frm)}/{t.cl.fb_port(t.tb(frm))}:{t.paths[frm]}")
     return root
 
 
@@ -1293,7 +1306,7 @@ def case_oldknock(t, a, res):
     root = make_probe(t, frm)
     t.wait_ready(t.next_host(frm))
     script = t.put_script(frm, "tb-reseat-knock.sh", WATCH_KNOCK)
-    t.raw(frm, f"rm -f /tmp/tb-reseat-write.hit; {t.isc(frm)} nohup setsid sh {script} {root}/bin {t.path} 900 "
+    t.raw(frm, f"rm -f /tmp/tb-reseat-write.hit; {t.isc(frm)} nohup setsid sh {script} {root}/bin {t.paths[frm]} 900 "
                f"localhost/{t.cl.fb_port(t.tb(frm))} >/dev/null 2>&1 < /dev/null &")
     try:
         frm, to, doc, t0, ino, guid = old_switch(t, res, "oldknock", "in_place_only")
@@ -1307,13 +1320,91 @@ def case_oldknock(t, a, res):
     equal_after(t, a, res, "oldknock", to)
 
 
+TRIGGER_SQL = """set term ^;
+execute block as begin
+  if (not exists(select 1 from rdb$relations where rdb$relation_name = 'TB_RESEAT_TRG')) then
+    execute statement 'create table tb_reseat_trg (id bigint not null primary key)';
+  if (not exists(select 1 from rdb$generators where rdb$generator_name = 'TB_RESEAT_TRG_G')) then
+    execute statement 'create sequence tb_reseat_trg_g';
+end^
+commit^
+create or alter trigger tb_reseat_on_connect on connect as
+begin
+  if (exists(select 1 from mon$attachments where mon$attachment_id = current_connection
+             and mon$remote_process containing 'nbackup')) then
+    insert into tb_reseat_trg values (gen_id(tb_reseat_trg_g, 1));
+  when any do begin end
+end^
+commit^
+"""
+
+
+def case_oldtrigger(t, a, res):
+    frm = t.master_host()
+    root = t.cl.h(t.tb(frm))["firebird"]["root"]
+
+    def isql(host, sql):
+        f = t.put_script(host, "tb-reseat-trigger.sql", sql)
+        return t.raw(host, f"{t.isc(host)} {root}/bin/isql -q -b -nod -i {f} "
+                           f"{t.addr(host)}/{t.cl.fb_port(t.tb(host))}:{t.paths[host]} 2>&1")[1]
+
+    def rows(host):
+        m = re.search(r"(\d+)", isql(host, "set heading off; select count(*) from tb_reseat_trg;\n"))
+        return int(m.group(1)) if m else -1
+
+    t.load_start(frm)
+    isql(frm, TRIGGER_SQL)
+    try:
+        # The trigger does write when nbackup runs it, or the case proves nothing.
+        n0 = rows(frm)
+        dsn = f"{t.addr(frm)}/{t.cl.fb_port(t.tb(frm))}:{t.paths[frm]}"
+        t.raw(frm, f"export {t.isc(frm)}; {root}/bin/nbackup -L {dsn} && {root}/bin/nbackup -N {dsn}")
+        n1 = rows(frm)
+        check(res, f"oldtrigger: nbackup without -T runs the trigger on {frm}", {"rows": n1 > n0}, before=n0, after=n1)
+        t.wait_ready(t.next_host(frm))
+        frm, to, doc, t0, ino, guid = old_switch(t, res, "oldtrigger", "in_place_only")
+        check_old(t, res, "oldtrigger", frm, doc, t0, ino, guid)
+        equal_after(t, a, res, "oldtrigger", to)
+        got = {h: rows(h) for h in t.hosts}
+        check(res, "oldtrigger: the switchover wrote no row of the trigger", {"rows": set(got.values()) == {n1}}, rows=got)
+    finally:
+        isql(t.master_host(), "drop trigger tb_reseat_on_connect;\ncommit;\n")
+
+
+def case_oldsegments(t, a, res):
+    frm = t.master_host()
+    to = t.next_host(frm)
+    arch = f"ls {t.paths[to]}.LogArch | grep -oE '[0-9]{{9}}$' | sort -n | tail -1"
+    _, top = t.raw(to, arch, check=False)
+    top = int(top.strip() or 0)
+    if top < 4:
+        res.record("oldsegments", "SKIP", why=f"{to} has no old segments (highest {top}): run some cycles first")
+        return
+    t.load_start(frm)
+    t.wait_ready(to)
+    t.raw(to, "systemctl restart $(systemctl list-units --plain --no-legend 'hqclusternode-master*' | awk '{print $1}')")
+    time.sleep(10)
+    t.wait_ready(to)
+    frm, to, doc, t0, ino, guid = old_switch(t, res, "oldsegments", "in_place_only")
+    check_old(t, res, "oldsegments", frm, doc, t0, ino, guid)
+    # Two or three segments, fewer than the old numbers.
+    t.load_start(to)
+    time.sleep(20)
+    t.load_stop()
+    ok, secs, det = t.files_equal(a.settle, to)
+    _, now = t.raw(to, arch, check=False)
+    check(res, "oldsegments: three files equal, no old segment left in the archive",
+          {"equal": ok, "old segments gone": int(now.strip() or 0) < top}, seconds=secs, highest_before=top,
+          highest_now=now.strip(), **det)
+
+
 def case_oldwritten(t, a, res):
     frm = t.master_host()
     t.load_start(frm)
     root = make_probe(t, frm)
     t.wait_ready(t.next_host(frm))
     script = t.put_script(frm, "tb-reseat-write.sh", WATCH_WRITE)
-    t.raw(frm, f"rm -f /tmp/tb-reseat-write.hit; {t.isc(frm)} nohup setsid sh {script} {root}/bin {t.path} 900 "
+    t.raw(frm, f"rm -f /tmp/tb-reseat-write.hit; {t.isc(frm)} nohup setsid sh {script} {root}/bin {t.paths[frm]} 900 "
                f"localhost/{t.cl.fb_port(t.tb(frm))} >/dev/null 2>&1 < /dev/null &")
     try:
         frm, to, doc, t0, ino, _ = old_switch(t, res, "oldwritten", "in_place_only", want_ok=False)

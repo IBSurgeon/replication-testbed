@@ -828,6 +828,8 @@ end the three files pass Firebird's online validation. The cases of A alone:
 |---|---|
 | `oldkill` | A's replica node is killed at each point of `--kill-points` while it binds A's file. HQbird 2.5 and 3.0 have one point more, `cleared`: name it in `--kill-points`. The switchover `ok`, A bound in place, files equal |
 | `oldknock` | an application tries to connect to A and to commit a row, one try after another, from the quiesce on: no row is committed, A bound in place, files equal |
+| `oldtrigger` | the database has an ON CONNECT trigger that writes a row when nbackup connects: the switchover writes no such row, files equal (needs a node that runs `nbackup -L -T`) |
+| `oldsegments` | the next master still has the segments of its last time as the master (old GUID, higher numbers), and its node restarted while the file was a replica: the new segments reach both replicas at once, files equal. Needs some cycles before it |
 | `oldwritten` | somebody opens A after the quiesce and commits a row, `-rejoin-mode in_place_only`: refused with `written_after_s`, no copy; `rejoin -rejoin-mode reinit` copies; files equal |
 | `oldnoagent` | fbagent on A is stopped after the quiesce, `in_place_only`: refused with `fbagent_required`, no copy; fbagent back, `rejoin -rejoin-mode in_place_only` goes on in place |
 | `oldreinit` | `-rejoin-mode reinit`: A gets a full copy, nothing is bound in place |
@@ -856,7 +858,7 @@ python tb.py dbs prepare --count 1 --no-seed
 python tb.py test reseat --only setup --service st3
 python tb.py test reseat --only cycle --rounds 40
 python tb.py test reseat --only behind,seg1,kill,noagent,nolink [--third-wait 30] [--kill-points fixup,conf]
-python tb.py test reseat --only oldkill,oldknock,oldwritten,oldnoagent,oldreinit,oldrcm
+python tb.py test reseat --only oldkill,oldknock,oldwritten,oldnoagent,oldreinit,oldrcm,oldtrigger,oldsegments
 ```
 
 ## forceenroll
