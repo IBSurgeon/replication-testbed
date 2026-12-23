@@ -235,6 +235,9 @@ def add_args(p):
     p.add_argument("--watch", type=int, default=120, help="seg1: seconds to watch C before the reinit")
     p.add_argument("--load-host", default="", help="host that runs fb-loadgen (default: the RCM host)")
     p.add_argument("--no-load", action="store_true", help="run without load")
+    p.add_argument("--restart-third", action="store_true",
+                   help="give the operator's consent to restart Firebird on the third host, although it also serves "
+                        "master databases of another service (needed for cycle with a second service on the hosts)")
 
 
 def run(cl, a):
@@ -529,6 +532,8 @@ class Svc(SW.Stand):
         the command. on_step: (step id, function), called once when that
         step of the operation is active or done."""
         args = ["switchover", "-service", self.svc_id, "-to", to, *more]
+        if self.a.restart_third and "-restart-third-firebird" not in args:
+            args.append("-restart-third-firebird")
         if self.a.third_wait:
             args += ["-third-replica-wait", str(self.a.third_wait)]
         t0 = time.time()
@@ -691,15 +696,29 @@ class Svc(SW.Stand):
 
     def validate(self, host):
         """Firebird's online validation of the service file: what it found (""
-        when clean) and the orphan back versions. Those are old versions of
-        records nothing refers to, left when a file was caught in the middle
-        of garbage collection (a restart, nbackup -L): space, not damage."""
+        when clean) and the orphan back versions, which are recorded and do
+        not fail the check: old versions of records nothing refers to. Firebird
+        leaves them without any node and replication: write load alone did it on
+        HQbird 2.5, load with nbackup -L/-N and sweeps on 3.0 (2026-12-23); a
+        full copy then carries them to the other hosts. 2.5 counts them as an
+        error of the relation, 3.0 as a warning. From 3.0 on the engine counts
+        a linked back version twice, so it can miss orphans."""
         n = self.tb(host)
         fb = self.cl.h(n)["firebird"]
         _, out = self.raw(host, f"{self.isc(host)} {fb['root']}/bin/fbsvcmgr localhost/{self.cl.fb_port(n)}:service_mgr "
                                 f"action_validate dbname {self.paths[host]} 2>&1", timeout=600, check=False)
-        orphans = [x.split("Warning:")[-1].strip() for x in out.splitlines() if "orphan backversions" in x]
-        out = "\n".join(x for x in out.splitlines() if "orphan backversions" not in x)
+        orphans, rest, here = [], [], 0
+        for x in out.splitlines():
+            if "orphan backversions" in x:
+                orphans.append(x.split("Warning:")[-1].strip())
+                here += 1
+                continue
+            m = re.search(r"Relation \d+ \(.*\) : (\d+) ERRORS found", x)
+            if not (m and here and int(m.group(1)) == here):
+                rest.append(x)
+            if re.search(r"Relation \d+ \(", x):
+                here = 0
+        out = "\n".join(rest)
         bad = [x.strip() for x in out.splitlines()
                if re.search(r"error|warning|corrupt|wrong|missing", x, re.I) and not re.search(r"\b0 errors? found", x)]
         return ("" if out.strip() and not bad else ("; ".join(bad[:3]) or "no output")), orphans
