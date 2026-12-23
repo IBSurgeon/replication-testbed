@@ -822,7 +822,12 @@ The old master A is bound in place too (hqcluster-node
 `docs/rebind-in-place-plan.ru.md`, node protocol minor 40, RCM step
 `rejoin_reseat`). `cycle` checks it after each switchover: the same file
 (inode), B's GUID in its control file, no reinit in its node's audit. At the
-end the three files pass Firebird's online validation. The cases of A alone:
+end the three files pass Firebird's online validation. Orphan back versions are
+recorded (`orphan_backversions`) and do not fail it: Firebird leaves them under
+write load without any node or replication, and a full copy carries them on.
+A cycle with a second service on the hosts needs `--restart-third`: Firebird of
+the third host also serves the master of the other service, and RCM restarts it
+only with the operator's consent. The cases of A alone:
 
 | Case | What it proves |
 |---|---|
