@@ -156,12 +156,14 @@ done
 """
 
 WATCH_WRITE = r"""#!/bin/sh
-# tb reseat: once the old master's file is fully shut down, open it, commit a
-# row and shut it down again. $1 Firebird bin  $2 database path
+# tb reseat: once the old master's file is fully shut down and the quiesce has
+# answered (the test makes the .go file then: a row written earlier is in the
+# journal and reaches the replicas), open the file, commit a row and shut it
+# down again. $1 Firebird bin  $2 database path
 # $3 seconds to give up  $4 host/port of Firebird. ISC_USER and ISC_PASSWORD come from the environment.
 END=$(($(date +%s) + $3))
 while [ "$(date +%s)" -lt "$END" ]; do
-  if "$1/gstat" -h "$2" 2>/dev/null | grep -q 'full shutdown'; then
+  if [ -f /tmp/tb-reseat-write.go ] && "$1/gstat" -h "$2" 2>/dev/null | grep -q 'full shutdown'; then
     "$1/gfix" -online normal "$4:$2" > /tmp/tb-reseat-write.log 2>&1
     echo "insert into tb_reseat_probe (id) select coalesce(max(id), 0) + 1 from tb_reseat_probe; commit;" |
       "$1/isql" -q -b "$4:$2" >> /tmp/tb-reseat-write.log 2>&1
@@ -1489,10 +1491,11 @@ def case_oldwritten(t, a, res):
     root = make_probe(t, frm)
     t.wait_ready(t.next_host(frm))
     script = t.put_script(frm, "tb-reseat-write.sh", WATCH_WRITE)
-    t.raw(frm, f"rm -f /tmp/tb-reseat-write.hit; {t.isc(frm)} nohup setsid sh {script} {root}/bin {t.paths[frm]} 900 "
+    t.raw(frm, f"rm -f /tmp/tb-reseat-write.hit /tmp/tb-reseat-write.go; {t.isc(frm)} nohup setsid sh {script} {root}/bin {t.paths[frm]} 900 "
                f"localhost/{t.cl.fb_port(t.tb(frm))} >/dev/null 2>&1 < /dev/null &")
     try:
-        frm, to, doc, t0, ino, _ = old_switch(t, res, "oldwritten", "in_place_only", want_ok=False)
+        frm, to, doc, t0, ino, _ = old_switch(t, res, "oldwritten", "in_place_only", want_ok=False,
+                                              on_step=("apply", lambda: t.raw(frm, "touch /tmp/tb-reseat-write.go")))
         _, hit = t.raw(frm, "cat /tmp/tb-reseat-write.hit; tail -5 /tmp/tb-reseat-write.log", check=False)
     finally:
         t.raw(frm, f"pkill -f '{script}' || true", check=False)
