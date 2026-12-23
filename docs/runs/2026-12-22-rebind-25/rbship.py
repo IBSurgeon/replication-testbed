@@ -45,12 +45,16 @@ def main():
                 sent = json.load(open(st))
             except (OSError, ValueError):
                 sent = {}
+            late = set()  # strictly in order: nothing after a segment that did not go
             for s in H.segs(db, "arch"):
                 if not s["complete"] or s["guid"] != own:
                     continue
                 key = "%s#%d" % (s["guid"], s["seq"])
                 for h in hosts:
-                    if key in sent.get(h, []) or os.path.exists("/data/hold.%s.%s" % (db, h)):
+                    if key in sent.get(h, []) or h in late:
+                        continue
+                    if os.path.exists("/data/hold.%s.%s" % (db, h)):
+                        late.add(h)
                         continue
                     if send(h, db, s["file"]):
                         sent.setdefault(h, []).append(key)
@@ -58,7 +62,7 @@ def main():
                             json.dump(sent, f)
                         os.replace(st + ".tmp", st)
                     else:
-                        break
+                        late.add(h)
         time.sleep(1)
 
 
