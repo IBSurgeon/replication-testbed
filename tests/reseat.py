@@ -38,6 +38,26 @@ the case 'setup' makes the service. Linux hosts only.
   nolink    the link B -> C is taken out of the cluster: class unknown; the
             link back; RCM reinits C; files equal
 
+The old master A (hqcluster-node docs/rebind-in-place-plan.ru.md; node
+protocol minor 40, RCM step rejoin_reseat). 'cycle' checks it too: after each
+switchover A's file is the same file (inode), under the new master's GUID,
+with no reinit in its node's audit; at the end the files pass Firebird's
+online validation. The cases of A alone:
+  oldkill     A's replica node is killed at each point of --kill-points while
+              it binds A's file: the switchover ok, A bound in place
+  oldknock    an application goes on trying to connect to A and to commit a row
+              from the quiesce on: it never gets in, A bound in place
+  oldwritten  somebody opens A's file after the quiesce and commits a row,
+              with -rejoin-mode in_place_only: the node refuses the file
+              (written_after_s), the step rejoin_reseat fails, no copy; then
+              'rejoin -rejoin-mode reinit' copies; files equal
+  oldnoagent  fbagent on A stops after the quiesce, in_place_only: refused
+              with fbagent_required, no copy; fbagent back; 'rejoin
+              -rejoin-mode in_place_only' goes on in place; files equal
+  oldreinit   -rejoin-mode reinit: A gets a full copy, nothing is bound
+  oldrcm      RCM is killed while the step rejoin_reseat runs: it goes on
+              after its start; A bound in place, no copy
+
 Each negative case is one switchover to the next host of the cycle; C is the
 host that is neither the master nor the target. When RCM does not bring C
 back within --recover-wait, the case fails and the test reinits C itself
@@ -50,6 +70,7 @@ import re
 import tempfile
 import threading
 import time
+from datetime import datetime
 
 from tblib import rcmstand as RS
 from tblib.cluster import TbError, log
@@ -59,13 +80,15 @@ from . import switchover as SW
 
 HELP = "switchover keeps the third replica: reseat in place, negative cases (RCM service of three hosts, under load)"
 
-CASES = ["setup", "cycle", "behind", "seg1", "kill", "noagent", "nolink"]
+CASES = ["setup", "cycle", "behind", "seg1", "kill", "noagent", "nolink",
+         "oldkill", "oldknock", "oldwritten", "oldnoagent", "oldreinit", "oldrcm"]
 TAG = "reseat"
 # Where to kill C's node, with the line that marks the point in its state
 # journal (journal.jsonl) or its file audit (db-file-ops.jsonl).
 KILL_POINTS = {
     "witness": ('"type":"reseat"', '"fixed":false'),   # the witness is written, nothing changed yet
-    "lock": ('"op":"nbackup_lock"', ""),                # after nbackup -L, before -F: rolls back
+    "cleared": ('"type":"reseat"', '"cleared":true'),   # 2.5 and 3.0 only: before gfix -replica {}, only forward
+    "lock": ('"op":"nbackup_lock"', ""),                # after nbackup -L, before -F: rolls back on 4.0 and 5.0
     "fixup": ('"op":"nbackup_fixup"', ""),              # after nbackup -F: only forward
     "fixed": ('"type":"reseat"', '"fixed":true'),       # the header checked, before -replica read_only
     "control": ('"reason":"reseat_control"', ""),        # the mailbox purged, control file G2:0 written
@@ -119,6 +142,43 @@ tail -n0 -F "$1" "$2" 2>/dev/null | while IFS= read -r l; do
 done
 """
 
+WATCH_WRITE = r"""#!/bin/sh
+# tb reseat: once the old master's file is fully shut down, open it, commit a
+# row and shut it down again. $1 Firebird bin  $2 database path
+# $3 seconds to give up  $4 host/port of Firebird. ISC_USER and ISC_PASSWORD come from the environment.
+END=$(($(date +%s) + $3))
+while [ "$(date +%s)" -lt "$END" ]; do
+  if "$1/gstat" -h "$2" 2>/dev/null | grep -q 'full shutdown'; then
+    "$1/gfix" -online normal "$4:$2" > /tmp/tb-reseat-write.log 2>&1
+    echo "insert into tb_reseat_probe (id) select coalesce(max(id), 0) + 1 from tb_reseat_probe; commit;" |
+      "$1/isql" -q -b "$4:$2" >> /tmp/tb-reseat-write.log 2>&1
+    rc=$?
+    "$1/gfix" -shut full -force 0 "$4:$2" >> /tmp/tb-reseat-write.log 2>&1
+    echo "$(date +%s) isql rc $rc" > /tmp/tb-reseat-write.hit
+    exit 0
+  fi
+  sleep 0.2
+done
+echo "$(date +%s) gave up" > /tmp/tb-reseat-write.hit
+"""
+
+WATCH_KNOCK = r"""#!/bin/sh
+# tb reseat: an application of the old master that goes on trying to connect
+# and to commit a row, one try after another, from its full shutdown on.
+# Arguments and environment as in tb-reseat-write.sh.
+END=$(($(date +%s) + $3)); n=0; ok=0
+while [ "$(date +%s)" -lt "$END" ]; do
+  "$1/gstat" -h "$2" 2>/dev/null | grep -q 'full shutdown' && break
+  sleep 0.1
+done
+while [ "$(date +%s)" -lt "$END" ]; do
+  echo "insert into tb_reseat_probe (id) select coalesce(max(id), 0) + 1 from tb_reseat_probe; commit;" |
+    "$1/isql" -q -b "$4:$2" > /dev/null 2>&1 && ok=$((ok + 1))
+  n=$((n + 1))
+  echo "tries $n committed $ok" > /tmp/tb-reseat-write.hit
+done
+"""
+
 WATCH_SEG1 = r"""#!/bin/sh
 # tb reseat: delete segment 1 of the new master's GUID from its archive.
 # $1 replication.conf  $2 database path  $3 seconds to give up
@@ -144,8 +204,8 @@ def add_args(p):
     p.add_argument("--rounds", type=int, default=40, help="cycle: number of switchovers")
     p.add_argument("--third-wait", type=int, default=0,
                    help="switchover -third-replica-wait in seconds (0: RCM's default, 60)")
-    p.add_argument("--kill-points", default=",".join(KILL_POINTS),
-                   help="kill: comma list of " + ",".join(KILL_POINTS))
+    p.add_argument("--kill-points", default=",".join(k for k in KILL_POINTS if k != "cleared"),
+                   help="kill, oldkill: comma list of " + ",".join(KILL_POINTS) + " (cleared: only HQbird 2.5 and 3.0)")
     p.add_argument("--settle", type=int, default=600, help="seconds for the three files to become equal")
     p.add_argument("--recover-wait", type=int, default=900,
                    help="seconds RCM gets to bring C back (reinit or reseat) before the test reinits it")
@@ -443,13 +503,15 @@ class Svc(SW.Stand):
                 raise TbError(f"switchover -check to {to} does not pass in {timeout} s: {text[-400:]}")
             time.sleep(15)
 
-    def switch(self, to):
+    def switch(self, to, *more, on_step=None):
         """One switchover; returns (rc, operation document, seconds). The
         load writes to the old master until its quiesce starts, then stops:
         it goes to the master's address, not through a router, and would
         attach again to the old master's file while the rejoin turns it into
-        a replica (gfix -replica: object in use)."""
-        args = ["switchover", "-service", self.svc_id, "-to", to]
+        a replica (gfix -replica: object in use). more: extra arguments of
+        the command. on_step: (step id, function), called once when that
+        step of the operation is active or done."""
+        args = ["switchover", "-service", self.svc_id, "-to", to, *more]
         if self.a.third_wait:
             args += ["-third-replica-wait", str(self.a.third_wait)]
         t0 = time.time()
@@ -465,6 +527,11 @@ class Svc(SW.Stand):
                 self.load_stop()
                 break
             th.join(2)
+        while th.is_alive() and on_step:
+            if self.quiesce_started(t0, on_step[0], 600):
+                on_step[1]()
+                break
+            th.join(0.2)
         th.join()
         rc, text, doc = box["r"]
         took = round(time.time() - t0)
@@ -478,16 +545,16 @@ class Svc(SW.Stand):
             doc = {"error": text[-400:]}
         return rc, doc or {}, took
 
-    def quiesce_started(self, t0):
-        """The running switchover of the service is at its quiesce step or later."""
+    def quiesce_started(self, t0, step="quiesce", timeout=60):
+        """The running switchover of the service is at that step or later."""
         _, _, doc = self.rcm("operations", "list", "-service", self.svc_id)
         for op in (doc or {}).get("operations") or []:
             if op.get("status") not in ("running", "", None):
                 continue
             for st in op.get("steps") or []:
-                if st.get("id") == "quiesce" and st.get("state") in ("active", "done"):
+                if st.get("id") == step and st.get("state") in ("active", "done"):
                     return True
-        return time.time() - t0 > 60
+        return time.time() - t0 > timeout
 
     def third_of(self, doc, host):
         """The operation's entry of the third replica on host."""
@@ -586,11 +653,46 @@ class Svc(SW.Stand):
         raise TbError(f"seed {frm} -> {to}: no end in {timeout} s")
 
     def file_guid(self, host):
-        """Database GUID from the header of the service file on host."""
+        """Database GUID from the header of the service file on host, in the
+        form the node uses. gstat of HQbird 2.5 and 3.0 (ODS 11 and 12) prints
+        the bytes in another order."""
         root = self.cl.h(self.tb(host))["firebird"]["root"]
-        _, out = self.raw(host, f"{root}/bin/gstat -h {self.path} 2>/dev/null | grep 'Database GUID'", check=False)
-        m = re.search(r"\{?([0-9A-Fa-f-]{36})\}?", out or "")
-        return norm_guid(m.group(1)) if m else ""
+        _, out = self.raw(host, f"{root}/bin/gstat -h {self.path} 2>/dev/null | grep 'Database GUID\\|ODS version'", check=False)
+        m = re.search(r"Database GUID:\s*\{?([0-9A-Fa-f-]{36})\}?", out or "")
+        g = norm_guid(m.group(1)) if m else ""
+        if g and re.search(r"ODS version\s+1[12]\b", out):
+            a, b, c, d, e = g.split("-")
+            g = "-".join([a[4:] + a[:4], b, c, d[2:] + d[:2], "".join(e[i + 2:i + 4] + e[i:i + 2] for i in (0, 4, 8))])
+        return g
+
+    def inode(self, host):
+        """Inode of the service file: a reinit puts another file there."""
+        _, out = self.raw(host, f"stat -c %i {self.path}", check=False)
+        return out.strip()
+
+    def validate(self, host):
+        """Firebird's online validation of the service file: "" when clean."""
+        n = self.tb(host)
+        fb = self.cl.h(n)["firebird"]
+        _, out = self.raw(host, f"{self.isc(host)} {fb['root']}/bin/fbsvcmgr localhost/{self.cl.fb_port(n)}:service_mgr "
+                                f"action_validate dbname {self.path} 2>&1", timeout=600, check=False)
+        bad = [x.strip() for x in out.splitlines()
+               if re.search(r"error|warning|corrupt|wrong|missing", x, re.I) and not re.search(r"\b0 errors? found", x)]
+        return "" if out.strip() and not bad else ("; ".join(bad[:3]) or "no output")
+
+    def isc(self, host):
+        """The Firebird login as environment variables of a shell command."""
+        s = self.cl.cfg.raw["secrets"]
+        return f"ISC_USER='{s['firebird_user']}' ISC_PASSWORD='{s['firebird_password']}'"
+
+    def rejoin(self, host, mode):
+        """hqbirdrcm rejoin of host; returns (rc, operation document)."""
+        rc, text, doc = self.rcm("rejoin", "-service", self.svc_id, "-host", host, "-rejoin-mode", mode)
+        op_id = (doc or {}).get("operation_id", "") or (doc or {}).get("id", "")
+        if op_id:
+            _, _, full = self.rcm("operations", "show", "-id", op_id)
+            doc = full or doc
+        return rc, doc or {"error": text[-400:]}
 
     def after_switch(self, to):
         """Load on the new master for --load-sec: segments of its GUID."""
@@ -725,7 +827,12 @@ def case_setup(t, a, res):
             ops.restart_firebird(t.cl, a_tb, "test bed: reseat setup")
         except TbError as e:
             log(f"restart: {e}")
-        st, out = t.cl.api(a_tb, "POST", "/v1/publication/sync", {})
+        try:
+            st, out = t.cl.api(a_tb, "POST", "/v1/publication/sync", {})
+        except TbError as e:
+            if "no_publications" not in str(e):  # HQbird 2.5 and 3.0 have none
+                raise
+            st = "none on this engine"
         res.record("setup: db1 enrolled on the master node", "PASS", root=root, publication=st)
     t.path, t.db = dbs[0]["path"], dbs[0]["db_id"]
     # The replica node of every host scans the master node's folder (RCM's
@@ -798,6 +905,40 @@ def save_doc(res, case, doc):
         json.dump(doc, f, indent=1)
 
 
+def downtime(doc):
+    """Seconds from the start of the quiesce step to the end of the step that
+    records the new master: the time the applications cannot write."""
+    at = {}
+    for st in doc.get("steps") or []:
+        for k in ("started_at", "ended_at"):
+            if st.get(k):
+                at[st["id"], k] = datetime.fromisoformat(re.sub(r"(\.\d{6})\d+", r"\1", st[k]).replace("Z", "+00:00"))
+    a, b = at.get(("quiesce", "started_at")), at.get(("epoch", "ended_at"))
+    return round((b - a).total_seconds(), 1) if a and b else None
+
+
+def rejoin_of(doc):
+    """The operation's entry of the old master's file."""
+    return (doc.get("data") or {}).get("rejoin") or {}
+
+
+def check_old(t, res, case, frm, doc, t0, ino, guid):
+    """The old master was bound in place: no copy, the same file, the new
+    master's GUID in its control file."""
+    r = rejoin_of(doc)
+    reinits = t.reinit_ops(t.audit_since(frm, "replica", t0))
+    ap = t.applied(frm)
+    steps, _, _ = SW.op_summary(doc)
+    check(res, f"{case}: the old master {frm} bound in place, no copy", {
+        "result done": r.get("result") == "done" and not r.get("error"),
+        "no reinit in the audit": not reinits,
+        "the same file": bool(ino) and t.inode(frm) == ino,
+        "control file of the new GUID": norm_guid(ap.get("control_guid")) == guid,
+        "step rejoin_verify done": steps.get("rejoin_verify", {}).get("state") == "done",
+    }, reinits=reinits, rejoin=r, verify=str(steps.get("rejoin_verify", {}).get("detail", ""))[:200],
+        control=(ap.get("control_guid"), ap.get("control_sequence"), ap.get("control_offset")))
+
+
 def one_switch(t, res, case, expect_class):
     """A switchover to the next host, then --load-sec of load on it. Returns
     (frm, to, c, doc, t0, n0, guid) or None when the operation failed
@@ -823,6 +964,7 @@ def one_switch(t, res, case, expect_class):
     check(res, f"{case}: {frm} -> {to}, third {c}", conds, seconds=took, third=th,
           reseat_step=str(step.get("detail", ""))[:300], op=t.last_op,
           not_done=[k for k, v in steps.items() if v.get("state") != "done"],
+          downtime_sec=downtime(doc),
           error=doc.get("error", "") if rc or status != "ok" else "", warnings=(doc.get("warnings") or [])[-4:])
     if rc != 0 or status != "ok":
         return None
@@ -841,10 +983,12 @@ def case_cycle(t, a, res):
     for i in range(1, a.rounds + 1):
         t.load_start()
         t.wait_ready(t.next_host(t.master_host()))
+        ino = t.inode(t.master_host())
         got = one_switch(t, res, f"cycle {i}", "ready")
         if not got:
             return
         frm, to, c, doc, t0, n0, guid = got
+        check_old(t, res, f"cycle {i}", frm, doc, t0, ino, guid)
         th = t.third_of(doc, c)
         moved = a.no_load or t.load_total() > 0
         rec = t.record(c)
@@ -877,6 +1021,8 @@ def case_cycle(t, a, res):
             return
         if state == "NEEDS_REINIT" and not t.repair(res, f"cycle {i}", c):
             return
+    bad = {h: t.validate(h) for h in t.hosts}
+    check(res, "cycle: online validation of the three files", {f"{h} clean": not v for h, v in bad.items()}, found=bad)
 
 
 # --------------------------------------------------------------- negatives --
@@ -1064,3 +1210,183 @@ def case_nolink(t, a, res):
     if got:
         _, to, c, doc, t0, _, guid = got
         t.recover(res, "nolink", to, c, t0, guid, expect="open", wait=300)
+
+
+# ---------------------------------------------------------- the old master --
+def old_switch(t, res, case, mode="", want_ok=True, on_step=None):
+    """One switchover for a case of the old master. Returns (frm, to, doc,
+    t0, inode of the old file, the new master's GUID)."""
+    frm = t.master_host()
+    to = t.next_host(frm)
+    ino = t.inode(frm)
+    t0 = time.time()
+    rc, doc, took = t.switch(to, *(["-rejoin-mode", mode] if mode else []), on_step=on_step)
+    steps, status, _ = SW.op_summary(doc)
+    save_doc(res, case, doc)
+    step = steps.get("rejoin_reseat", {})
+    conds = {"status ok": status == "ok"} if want_ok else {
+        "status failed": status == "failed", "step rejoin_reseat failed": step.get("state") == "failed"}
+    conds[f"the master is {to}"] = t.master_host() == to
+    check(res, f"{case}: {frm} -> {to} {mode}".strip(), conds, seconds=took, downtime_sec=downtime(doc), op=t.last_op,
+          rejoin=rejoin_of(doc), reseat_step=str(step.get("detail", ""))[:300], warnings=(doc.get("warnings") or [])[-4:])
+    if conds[f"the master is {to}"] is not True:
+        raise TbError(f"{case}: the switchover did not move the master: {str(doc)[:300]}")
+    return frm, to, doc, t0, ino, t.file_guid(to)
+
+
+def equal_after(t, a, res, case, to):
+    t.after_switch(to)
+    t.load_stop()
+    ok, secs, det = t.files_equal(a.settle, to)
+    check(res, f"{case}: three files equal", {"equal": ok}, seconds=secs, **det)
+
+
+def stopped_in_place(t, res, case, frm, doc, t0, ino, code):
+    """in_place_only and a refusal: nothing was copied, the file stays."""
+    r = rejoin_of(doc)
+    reinits = t.reinit_ops(t.audit_since(frm, "replica", t0))
+    st = t.service().get("state")
+    check(res, f"{case}: {frm} refused with {code}, no copy, the file stays", {
+        code: code in json.dumps(r), "stopped": bool(r.get("stopped")), "no reinit": not reinits,
+        "the same file": t.inode(frm) == ino}, rejoin=r, reinits=reinits, service_state=st)
+
+
+def case_oldkill(t, a, res):
+    for p in [p.strip() for p in a.kill_points.split(",") if p.strip()]:
+        case = f"oldkill at {p}"
+        frm = t.master_host()
+        t.load_start(frm)
+        t.wait_ready(t.next_host(frm))
+        journal, ops = t.node_files(frm, "replica")
+        pat = t.node_dir(frm, "replica") + "/hqclusternod[e] serve"
+        m1, m2 = KILL_POINTS[p]
+        script = t.put_script(frm, "tb-reseat-watch.sh", WATCH_KILL)
+        t.raw(frm, f"rm -f /tmp/tb-reseat-watch.hit; nohup setsid sh {script} {journal} {ops} "
+                   f"'{m1}' '{m2}' '{pat}' >/dev/null 2>&1 < /dev/null &")
+        try:
+            frm, to, doc, t0, ino, guid = old_switch(t, res, case)
+            _, hit = t.raw(frm, "cat /tmp/tb-reseat-watch.hit 2>/dev/null || true", check=False)
+        finally:
+            t.raw(frm, f"pkill -f '{script}' || true; pkill -f 'tail -n0 -F {journal}' || true", check=False)
+        res.record(f"{case}: the replica node of {frm} killed at the point", "PASS" if hit.strip() else "FAIL",
+                   hit=hit.strip()[:300])
+        check_old(t, res, case, frm, doc, t0, ino, guid)
+        lines = t.audit_since(frm, "replica", t0)
+        check(res, f"{case}: forward only after -F", {"forward only": forward_only(lines)},
+              audit=[f"{d.get('op')}:{d.get('reason', '')}" for d in lines][-12:])
+        equal_after(t, a, res, case, to)
+
+
+def make_probe(t, frm):
+    """The table the applications of the old master write to."""
+    root = t.cl.h(t.tb(frm))["firebird"]["root"]
+    t.raw(frm, f"echo \"set term ^; execute block as begin if (not exists(select 1 from rdb\\$relations where "
+               f"rdb\\$relation_name = 'TB_RESEAT_PROBE')) then execute statement "
+               f"'create table tb_reseat_probe (id integer not null primary key)'; end^ set term ;^ commit;\" | "
+               f"{t.isc(frm)} {root}/bin/isql -q -b {t.addr(frm)}/{t.cl.fb_port(t.tb(frm))}:{t.path}")
+    return root
+
+
+def case_oldknock(t, a, res):
+    frm = t.master_host()
+    t.load_start(frm)
+    root = make_probe(t, frm)
+    t.wait_ready(t.next_host(frm))
+    script = t.put_script(frm, "tb-reseat-knock.sh", WATCH_KNOCK)
+    t.raw(frm, f"rm -f /tmp/tb-reseat-write.hit; {t.isc(frm)} nohup setsid sh {script} {root}/bin {t.path} 900 "
+               f"localhost/{t.cl.fb_port(t.tb(frm))} >/dev/null 2>&1 < /dev/null &")
+    try:
+        frm, to, doc, t0, ino, guid = old_switch(t, res, "oldknock", "in_place_only")
+        _, hit = t.raw(frm, "cat /tmp/tb-reseat-write.hit", check=False)
+    finally:
+        t.raw(frm, f"pkill -f '{script}' || true", check=False)
+    m = re.search(r"tries (\d+) committed (\d+)", hit or "")
+    check(res, f"oldknock: an application knocked at {frm} all the time and never got in",
+          {"tries": bool(m) and int(m.group(1)) > 5, "committed 0": bool(m) and m.group(2) == "0"}, hit=(hit or "").strip())
+    check_old(t, res, "oldknock", frm, doc, t0, ino, guid)
+    equal_after(t, a, res, "oldknock", to)
+
+
+def case_oldwritten(t, a, res):
+    frm = t.master_host()
+    t.load_start(frm)
+    root = make_probe(t, frm)
+    t.wait_ready(t.next_host(frm))
+    script = t.put_script(frm, "tb-reseat-write.sh", WATCH_WRITE)
+    t.raw(frm, f"rm -f /tmp/tb-reseat-write.hit; {t.isc(frm)} nohup setsid sh {script} {root}/bin {t.path} 900 "
+               f"localhost/{t.cl.fb_port(t.tb(frm))} >/dev/null 2>&1 < /dev/null &")
+    try:
+        frm, to, doc, t0, ino, _ = old_switch(t, res, "oldwritten", "in_place_only", want_ok=False)
+        _, hit = t.raw(frm, "cat /tmp/tb-reseat-write.hit; tail -5 /tmp/tb-reseat-write.log", check=False)
+    finally:
+        t.raw(frm, f"pkill -f '{script}' || true", check=False)
+    check(res, f"oldwritten: a row committed in the old master {frm} after the quiesce", {"rc 0": "isql rc 0" in hit}, hit=hit[-300:])
+    stopped_in_place(t, res, "oldwritten", frm, doc, t0, ino, "written_after_s")
+    rc, op = t.rejoin(frm, "reinit")
+    check(res, f"oldwritten: rejoin of {frm} with a copy", {"rc 0": rc == 0, "status ok": op.get("status") == "ok",
+          "another file": t.inode(frm) != ino}, error=op.get("error", ""))
+    equal_after(t, a, res, "oldwritten", to)
+
+
+def case_oldnoagent(t, a, res):
+    frm = t.master_host()
+    unit = t.cl.h(t.tb(frm))["fbagent"].get("service") or "hqbirdfbagent"
+    t.load_start(frm)
+    t.wait_ready(t.next_host(frm))
+    try:
+        frm, to, doc, t0, ino, guid = old_switch(t, res, "oldnoagent", "in_place_only", want_ok=False,
+                                                 on_step=("apply", lambda: t.raw(frm, f"systemctl stop {unit}")))
+    finally:
+        t.raw(frm, f"systemctl start {unit}", check=False)
+    stopped_in_place(t, res, "oldnoagent", frm, doc, t0, ino, "fbagent_required")
+    # The new master writes meanwhile and keeps the segments for the file.
+    t.after_switch(to)
+    t.load_stop()
+    rc, op = t.rejoin(frm, "in_place_only")
+    save_doc(res, "oldnoagent rejoin", op)
+    check(res, f"oldnoagent: rejoin of {frm} goes on in place", {"rc 0": rc == 0, "status ok": op.get("status") == "ok"},
+          error=op.get("error", ""), warnings=(op.get("warnings") or [])[-3:])
+    check_old(t, res, "oldnoagent", frm, op, t0, ino, guid)
+    equal_after(t, a, res, "oldnoagent", to)
+
+
+def case_oldreinit(t, a, res):
+    t.load_start()
+    t.wait_ready(t.next_host(t.master_host()))
+    frm, to, doc, t0, ino, _ = old_switch(t, res, "oldreinit", "reinit")
+    lines = t.audit_since(frm, "replica", t0)
+    check(res, f"oldreinit: {frm} got a full copy", {"another file": t.inode(frm) != ino, "a reinit in the audit": bool(t.reinit_ops(lines)),
+          "nothing bound in place": "nbackup_fixup" not in [d.get("op") for d in lines]}, rejoin=rejoin_of(doc))
+    equal_after(t, a, res, "oldreinit", to)
+
+
+def case_oldrcm(t, a, res):
+    t.load_start()
+    t.wait_ready(t.next_host(t.master_host()))
+    r = t.cl.cfg.rcm_host
+    host = next(h for h in t.hosts if t.tb(h) == r)
+    before = t.last_op
+    frm = t.master_host()
+    to = t.next_host(frm)
+    ino = t.inode(frm)
+    t0 = time.time()
+    # The command of the switchover ends with its RCM: the operation is read
+    # after the restart.
+    t.switch(to, on_step=("rejoin_reseat", lambda: t.raw(host, "systemctl kill -s KILL hqbirdrcm; sleep 1; systemctl start hqbirdrcm")))
+    end = time.time() + 600
+    op = {}
+    while time.time() < end:
+        _, _, doc = t.rcm("operations", "list", "-service", t.svc_id)
+        ops = [o for o in (doc or {}).get("operations") or [] if o.get("kind") == "switchover"]
+        op = max(ops, key=lambda o: o.get("started_at", ""), default={})
+        if op.get("status") not in ("running", "", None) and op.get("id") != before:
+            break
+        time.sleep(5)
+    _, _, full = t.rcm("operations", "show", "-id", op.get("id", ""))
+    doc = full or op
+    save_doc(res, "oldrcm", doc)
+    check(res, f"oldrcm: {frm} -> {to}, RCM killed in rejoin_reseat, the operation goes on", {
+        "status ok": doc.get("status") == "ok", f"the master is {to}": t.master_host() == to},
+        op=op.get("id"), warnings=(doc.get("warnings") or [])[-4:], resumed=doc.get("resumed", ""))
+    check_old(t, res, "oldrcm", frm, doc, t0, ino, t.file_guid(to))
+    equal_after(t, a, res, "oldrcm", to)

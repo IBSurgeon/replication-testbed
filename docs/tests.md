@@ -818,6 +818,24 @@ next to `results.json` (`op-<case>.json`).
 | `noagent` | fbagent on C is stopped: C is `ready` at `apply` (the apply step; the final document says `failed`), the reseat is refused with 409 `fbagent_required`, result `failed` with a warning on C; the switchover `ok`; fbagent started again; no silent divergence; a reinit brings C back. RCM's reinit right after the operation fails while fbagent is down |
 | `nolink` | the link B -> C is taken out of the cluster (`cluster apply`): class `unknown` with a warning on C, C not bound in place; the switchover `ok`; the link back; no silent divergence; a reinit brings C back. RCM's reinit right after the operation may fail while the link is down |
 
+The old master A is bound in place too (hqcluster-node
+`docs/rebind-in-place-plan.ru.md`, node protocol minor 40, RCM step
+`rejoin_reseat`). `cycle` checks it after each switchover: the same file
+(inode), B's GUID in its control file, no reinit in its node's audit. At the
+end the three files pass Firebird's online validation. The cases of A alone:
+
+| Case | What it proves |
+|---|---|
+| `oldkill` | A's replica node is killed at each point of `--kill-points` while it binds A's file. HQbird 2.5 and 3.0 have one point more, `cleared`: name it in `--kill-points`. The switchover `ok`, A bound in place, files equal |
+| `oldknock` | an application tries to connect to A and to commit a row, one try after another, from the quiesce on: no row is committed, A bound in place, files equal |
+| `oldwritten` | somebody opens A after the quiesce and commits a row, `-rejoin-mode in_place_only`: refused with `written_after_s`, no copy; `rejoin -rejoin-mode reinit` copies; files equal |
+| `oldnoagent` | fbagent on A is stopped after the quiesce, `in_place_only`: refused with `fbagent_required`, no copy; fbagent back, `rejoin -rejoin-mode in_place_only` goes on in place |
+| `oldreinit` | `-rejoin-mode reinit`: A gets a full copy, nothing is bound in place |
+| `oldrcm` | RCM is killed while `rejoin_reseat` runs: it goes on after its start, A bound in place |
+
+The test runs on HQbird 2.5 and 3.0 too. On 3.0 turn off the trace tasks of
+fbagent on every host first: a trace session can stop a 3.0 replica.
+
 In every negative case C must never be `IN_SYNC` under B's GUID with data other
 than B's (C applied all it has and its data differ on two polls in a row).
 When RCM does not bring C back within `--recover-wait` s, the case fails and
@@ -838,6 +856,7 @@ python tb.py dbs prepare --count 1 --no-seed
 python tb.py test reseat --only setup --service st3
 python tb.py test reseat --only cycle --rounds 40
 python tb.py test reseat --only behind,seg1,kill,noagent,nolink [--third-wait 30] [--kill-points fixup,conf]
+python tb.py test reseat --only oldkill,oldknock,oldwritten,oldnoagent,oldreinit,oldrcm
 ```
 
 ## forceenroll
