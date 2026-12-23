@@ -79,6 +79,7 @@ from datetime import datetime
 
 from tblib import rcmstand as RS
 from tblib.cluster import TbError, log
+from tblib.remote import RemoteError
 from tblib.results import Results
 
 from . import switchover as SW
@@ -238,7 +239,7 @@ def run(cl, a):
     if "setup" in only:
         try:
             case_setup(t, a, res)
-        except TbError as e:
+        except (TbError, RemoteError) as e:
             res.record("setup", "FAIL", note=str(e)[:400])
             return res.finish()
     t.attach()
@@ -249,7 +250,7 @@ def run(cl, a):
             log(f"reseat: {name}")
             try:
                 globals()["case_" + name](t, a, res)
-            except TbError as e:
+            except (TbError, RemoteError) as e:
                 res.record(name, "FAIL", note=str(e)[:400])
     finally:
         t.load_stop()
@@ -475,7 +476,7 @@ class Svc(SW.Stand):
                                {"dsn": dsn, "mode": "write", "conns": "2:4", "think_ms": 50, "extended": False,
                                 "tag": TAG})
                 break
-            except TbError as e:
+            except (TbError, RemoteError) as e:
                 if i == 2:
                     raise
                 log(f"load start on {master}: {str(e)[:160]}; again in 20 s")
@@ -797,7 +798,7 @@ class Svc(SW.Stand):
                 check(res, f"{case}: the test's reinit {b} -> {c} brings C back", {
                     "reinit done": op.get("state") == "succeeded", "files equal": okr},
                     seconds=secs, op_state=op.get("state"), **det)
-            except TbError as e:
+            except (TbError, RemoteError) as e:
                 res.record(f"{case}: the test's reinit {b} -> {c}", "FAIL", note=str(e)[:300])
                 raise
         else:
@@ -832,11 +833,11 @@ def case_setup(t, a, res):
         from tblib import ops
         try:
             ops.restart_firebird(t.cl, a_tb, "test bed: reseat setup")
-        except TbError as e:
+        except (TbError, RemoteError) as e:
             log(f"restart: {e}")
         try:
             st, out = t.cl.api(a_tb, "POST", "/v1/publication/sync", {})
-        except TbError as e:
+        except (TbError, RemoteError) as e:
             if "no_publications" not in str(e):  # HQbird 2.5 and 3.0 have none
                 raise
             st = "none on this engine"
