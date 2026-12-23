@@ -830,10 +830,15 @@ end the three files pass Firebird's online validation. The cases of A alone:
 | `oldknock` | an application tries to connect to A and to commit a row, one try after another, from the quiesce on: no row is committed, A bound in place, files equal |
 | `oldtrigger` | the database has an ON CONNECT trigger that writes a row when nbackup connects: the switchover writes no such row, files equal (needs a node that runs `nbackup -L -T`) |
 | `oldsegments` | the next master still has the segments of its last time as the master (old GUID, higher numbers), and its node restarted while the file was a replica: the new segments reach both replicas at once, files equal. Needs some cycles before it |
+| `othermaster` | a second service (`--second`) has its master on C's host. Without `-restart-third-firebird` C is bound in place and waits for a restart of Firebird on HQbird 2.5 and 3.0 (`waits_restart`); with it RCM restarts Firebird. Files of both services equal |
+| `oldnode` | the old master's host runs an older node (`hqclusternode.stable` beside the binary): RCM makes a full copy, files equal |
 | `oldwritten` | somebody opens A after the quiesce and commits a row, `-rejoin-mode in_place_only`: refused with `written_after_s`, no copy; `rejoin -rejoin-mode reinit` copies; files equal |
 | `oldnoagent` | fbagent on A is stopped after the quiesce, `in_place_only`: refused with `fbagent_required`, no copy; fbagent back, `rejoin -rejoin-mode in_place_only` goes on in place |
 | `oldreinit` | `-rejoin-mode reinit`: A gets a full copy, nothing is bound in place |
 | `oldrcm` | RCM is killed while `rejoin_reseat` runs: it goes on after its start, A bound in place |
+
+`setup --service <second> --db db2 --paths-differ` makes the second service of
+`othermaster`, with another folder on each host. The cases run on it too.
 
 The test runs on HQbird 2.5 and 3.0 too. On 3.0 turn off the trace tasks of
 fbagent on every host first: a trace session can stop a 3.0 replica.

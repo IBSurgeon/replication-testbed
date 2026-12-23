@@ -60,6 +60,12 @@ online validation. The cases of A alone:
   oldsegments the next master still has the segments of its last time as the
               master, and its node restarted while the file was a replica: the
               new segments reach both replicas at once, files equal
+  othermaster a second service (--second, made by setup) has its master on C's
+              host: without -restart-third-firebird C is bound and waits for a
+              restart of Firebird (HQbird 2.5 and 3.0), with it RCM restarts
+              it; the second service's data stay equal too
+  oldnode     the old master's host runs an older node (hqclusternode.stable
+              beside the binary): RCM makes a full copy, files equal
   oldrcm      RCM is killed while the step rejoin_reseat runs: it goes on
               after its start; A bound in place, no copy
 
@@ -87,7 +93,8 @@ from . import switchover as SW
 HELP = "switchover keeps the third replica: reseat in place, negative cases (RCM service of three hosts, under load)"
 
 CASES = ["setup", "cycle", "behind", "seg1", "kill", "noagent", "nolink",
-         "oldkill", "oldknock", "oldwritten", "oldnoagent", "oldreinit", "oldrcm", "oldtrigger", "oldsegments"]
+         "oldkill", "oldknock", "oldwritten", "oldnoagent", "oldreinit", "oldrcm", "oldtrigger", "oldsegments",
+         "othermaster", "oldnode"]
 TAG = "reseat"
 # Where to kill C's node, with the line that marks the point in its state
 # journal (journal.jsonl) or its file audit (db-file-ops.jsonl).
@@ -209,6 +216,8 @@ def add_args(p):
     p.add_argument("--only", default="", help="comma list of: " + ",".join(CASES) + " (default all but setup)")
     p.add_argument("--paths-differ", action="store_true",
                    help="setup: another folder for the service file on each host")
+    p.add_argument("--db", default="db1", help="setup: the test database (folder name) the service is made of")
+    p.add_argument("--second", default="", help="othermaster: the id of a second service on the same hosts")
     p.add_argument("--service", default="st3", help="RCM service id (setup makes it)")
     p.add_argument("--rounds", type=int, default=40, help="cycle: number of switchovers")
     p.add_argument("--third-wait", type=int, default=0,
@@ -815,7 +824,7 @@ def case_setup(t, a, res):
         return
     a_host = t.hosts[0]
     a_tb = t.tb(a_host)
-    dbs = t.cl.test_dbs(which="db1")
+    dbs = t.cl.test_dbs(which=a.db)
     if not dbs:
         # An easy-install node has no databases.root: enroll the folder of
         # 'dbs prepare' on the master node, then restart Firebird and turn
@@ -827,9 +836,9 @@ def case_setup(t, a, res):
         end = time.time() + 180
         while not dbs and time.time() < end:
             time.sleep(10)
-            dbs = t.cl.test_dbs(which="db1")
+            dbs = t.cl.test_dbs(which=a.db)
         if not dbs:
-            raise TbError("no db1 on the master: run 'tb.py dbs prepare --count 1 --no-seed' first")
+            raise TbError(f"no {a.db} on the master: run 'tb.py dbs prepare --count 1 --no-seed' first")
         from tblib import ops
         try:
             ops.restart_firebird(t.cl, a_tb, "test bed: reseat setup")
@@ -857,8 +866,11 @@ def case_setup(t, a, res):
     rel = posixpath.relpath(path, root)
     for h in t.hosts:
         body = {"root": root, "recursive": True, "template": "*.fdb"}
-        if h == a_host:
-            body["exclude_paths"] = [rel]
+        # Keep what is left out already: a second service on these hosts.
+        st, rcfg = t.node(h, "replica", "GET", "/v1/config")
+        cur = (((rcfg or {}).get("config") or {}).get("databases") or {}).get("exclude_paths") or []
+        if h == a_host or cur:
+            body["exclude_paths"] = sorted(set(cur) | ({rel} if h == a_host else set()))
         st, out = t.node(h, "replica", "PUT", "/v1/config", {"databases": body})
         if st != 200:
             raise TbError(f"{t.node_id(h, 'replica')}: PUT /v1/config: {st} {json.dumps(out)[:300]}")
@@ -1358,7 +1370,7 @@ def case_oldtrigger(t, a, res):
     try:
         # The trigger does write when nbackup runs it, or the case proves nothing.
         n0 = rows(frm)
-        dsn = f"{t.addr(frm)}/{t.cl.fb_port(t.tb(frm))}:{t.paths[frm]}"
+        dsn = f"localhost/{t.cl.fb_port(t.tb(frm))}:{t.paths[frm]}"  # nbackup takes no remote address
         t.raw(frm, f"export {t.isc(frm)}; {root}/bin/nbackup -L {dsn} && {root}/bin/nbackup -N {dsn}")
         n1 = rows(frm)
         check(res, f"oldtrigger: nbackup without -T runs the trigger on {frm}", {"rows": n1 > n0}, before=n0, after=n1)
@@ -1397,6 +1409,78 @@ def case_oldsegments(t, a, res):
     check(res, "oldsegments: three files equal, no old segment left in the archive",
           {"equal": ok, "old segments gone": int(now.strip() or 0) < top}, seconds=secs, highest_before=top,
           highest_now=now.strip(), **det)
+
+
+def case_othermaster(t, a, res):
+    if not a.second:
+        res.record("othermaster", "SKIP", why="no --second service")
+        return
+    a2 = type(a)(**{**vars(a), "service": a.second})
+    t2 = Svc(t.cl, a2)
+    t2.attach()
+    for consent in (False, True):
+        frm = t.master_host()
+        to = t.next_host(frm)
+        c = next(h for h in t.hosts if h not in (frm, to))
+        case = f"othermaster {'with' if consent else 'without'} the consent"
+        for _ in range(2):
+            if t2.master_host() == c:
+                break
+            t2.wait_ready(t2.next_host(t2.master_host()))
+            t2.switch(t2.next_host(t2.master_host()))
+        check(res, f"{case}: the master of {a.second} is on {c}", {"there": t2.master_host() == c})
+        t.load_start(frm)
+        t.wait_ready(to)
+        ino, t0 = t.inode(frm), time.time()
+        rc, doc, took = t.switch(to, *(["-restart-third-firebird"] if consent else []))
+        save_doc(res, case, doc)
+        _, status, _ = SW.op_summary(doc)
+        third = t.third_of(doc, c)
+        legacy = third.get("restart") in ("manual", "done")
+        want = ("done" if consent or not legacy else "waits_restart")
+        check(res, f"{case}: {frm} -> {to}, third {c}", {"status ok": status == "ok", f"result {want}": third.get("result") == want},
+              seconds=took, downtime_sec=downtime(doc), third=third, warnings=(doc.get("warnings") or [])[-3:])
+        check_old(t, res, case, frm, doc, t0, ino, t.file_guid(to))
+        if want == "waits_restart":
+            t.after_switch(to)
+            from tblib import ops
+            ops.restart_firebird(t.cl, t.tb(c), "test bed: the restart the replica waits for")
+        equal_after(t, a, res, case, to)
+        ok, secs, det = t2.files_equal(a.settle, t2.master_host())
+        check(res, f"{case}: files of {a.second} equal", {"equal": ok}, seconds=secs, **det)
+
+
+def node_binary(t, host, name):
+    """Runs both nodes of host with another binary that lies beside the
+    current one. Returns the versions."""
+    return t.raw(host, f"""for d in /opt/hqclusternode/*/; do r=$(basename $d)
+[ -f $d/{name} ] || {{ echo "no {name} in $d"; exit 3; }}
+u=$(systemctl list-units --plain --no-legend "hqclusternode-$r*" | awk '{{print $1}}')
+systemctl stop $u; [ -f $d/hqclusternode.tested ] || cp $d/hqclusternode $d/hqclusternode.tested
+cp $d/{name} $d/hqclusternode.new && chmod 755 $d/hqclusternode.new && mv $d/hqclusternode.new $d/hqclusternode
+systemctl start $u; $d/hqclusternode version | tr -d '\\n' | cut -c1-120; echo; done""")[1]
+
+
+def case_oldnode(t, a, res):
+    frm = t.master_host()
+    try:
+        v = node_binary(t, frm, "hqclusternode.stable")
+    except (TbError, RemoteError) as e:
+        res.record("oldnode", "SKIP", why=str(e)[:200])
+        return
+    try:
+        time.sleep(30)
+        t.load_start(frm)
+        t.wait_ready(t.next_host(frm))
+        frm, to, doc, t0, ino, guid = old_switch(t, res, "oldnode")
+        r = rejoin_of(doc)
+        check(res, f"oldnode: {frm} got a full copy", {"mode reinit": r.get("mode") == "reinit" or bool(
+            t.reinit_ops(t.audit_since(frm, "replica", t0))), "another file": t.inode(frm) != ino}, rejoin=r, versions=v)
+        equal_after(t, a, res, "oldnode", to)
+    finally:
+        node_binary(t, frm, "hqclusternode.tested")
+        t.raw(frm, "rm -f /opt/hqclusternode/*/hqclusternode.tested", check=False)
+    time.sleep(30)
 
 
 def case_oldwritten(t, a, res):
