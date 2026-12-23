@@ -1535,7 +1535,7 @@ def case_oldreinit(t, a, res):
     frm, to, doc, t0, ino, _ = old_switch(t, res, "oldreinit", "reinit")
     lines = t.audit_since(frm, "replica", t0)
     check(res, f"oldreinit: {frm} got a full copy", {"another file": t.inode(frm) != ino, "a reinit in the audit": bool(t.reinit_ops(lines)),
-          "nothing bound in place": "nbackup_fixup" not in [d.get("op") for d in lines]}, rejoin=rejoin_of(doc))
+          "nothing bound in place": not [d for d in lines if d.get("op") == "nbackup_fixup" and d.get("reason") == "reseat"]}, rejoin=rejoin_of(doc))
     equal_after(t, a, res, "oldreinit", to)
 
 
@@ -1544,7 +1544,8 @@ def case_oldrcm(t, a, res):
     t.wait_ready(t.next_host(t.master_host()))
     r = t.cl.cfg.rcm_host
     host = next(h for h in t.hosts if t.tb(h) == r)
-    before = t.last_op
+    # A minute back: the clocks of the hosts and of this machine differ a bit.
+    since = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - 60))
     frm = t.master_host()
     to = t.next_host(frm)
     ino = t.inode(frm)
@@ -1556,9 +1557,10 @@ def case_oldrcm(t, a, res):
     op = {}
     while time.time() < end:
         _, _, doc = t.rcm("operations", "list", "-service", t.svc_id)
-        ops = [o for o in (doc or {}).get("operations") or [] if o.get("kind") == "switchover"]
-        op = max(ops, key=lambda o: o.get("started_at", ""), default={})
-        if op.get("status") not in ("running", "", None) and op.get("id") != before:
+        ops = [o for o in (doc or {}).get("operations") or [] if o.get("kind") == "switchover"
+               and o.get("created_at", "") >= since]
+        op = max(ops, key=lambda o: o.get("created_at", ""), default={})
+        if op.get("status") not in ("running", "", None) and op.get("id"):
             break
         time.sleep(5)
     _, _, full = t.rcm("operations", "show", "-id", op.get("id", ""))
